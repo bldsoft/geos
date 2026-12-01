@@ -66,6 +66,34 @@ func TestPatchOverridesBaseCity(t *testing.T) {
 	require.ErrorIs(t, err, utils.ErrNotFound)
 }
 
+func TestEmptyCustomPatchMetadata(t *testing.T) {
+	basePatch := mustDatabasePatch(t, `{
+		"8.8.8.0/24": {
+			"country": {"isoCode": "US", "names": {"en": "United States"}}
+		}
+	}`)
+	base := &MaxmindDatabase{}
+	raw := append([]byte(nil), basePatch.dbRaw...)
+	base.reader.Store(basePatch.db)
+	base.dbRaw.Store(&raw)
+
+	patchPath := filepath.Join(t.TempDir(), "missing_patch.json")
+	custom := NewCustomDatabase(context.Background(), source.NewTSUpdatableFile(patchPath, ""))
+
+	_, err := custom.MetaData(context.Background())
+	require.ErrorIs(t, err, ErrNoDatabases)
+	require.ErrorContains(t, err, patchPath)
+
+	baseMeta, err := base.MetaData(context.Background())
+	require.NoError(t, err)
+
+	got, err := NewPatchedDatabase(base).SetCustom(custom).MetaData(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, baseMeta.DatabaseType, got.DatabaseType)
+	require.Equal(t, baseMeta.BuildEpoch, got.BuildEpoch)
+	require.Equal(t, baseMeta.NodeCount, got.NodeCount)
+}
+
 func TestLocalPatchReloadsOnMtime(t *testing.T) {
 	t.Parallel()
 

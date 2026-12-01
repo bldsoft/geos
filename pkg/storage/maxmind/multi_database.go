@@ -156,7 +156,7 @@ func (db *MultiMaxMindDB) RawData(ctx context.Context) (io.Reader, error) {
 		return nonEmtpyDbs[0].RawData(ctx)
 	}
 
-	key, ok := db.mergedCacheKey(ctx, db.dbs)
+	key, ok := db.mergedCacheKey(ctx, nonEmtpyDbs)
 	if ok {
 		if cached := db.cachedMerged(key); cached != nil {
 			return bytes.NewBuffer(cached), nil
@@ -337,6 +337,9 @@ func (db *MultiMaxMindDB) MetaData(ctx context.Context) (*maxminddb.Metadata, er
 	var patchEpochs []uint
 	for _, child := range db.dbs[1:] {
 		meta, err := child.MetaData(ctx)
+		if errors.Is(err, ErrNoDatabases) {
+			continue
+		}
 		if err != nil {
 			log.FromContext(ctx).WarnWithFields(log.Fields{"err": err}, "failed to get db metadata")
 			continue

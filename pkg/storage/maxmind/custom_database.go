@@ -2,6 +2,7 @@ package maxmind
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"iter"
 	"net/netip"
@@ -51,7 +52,11 @@ func (db *CustomDatabase) RawData(ctx context.Context) (io.Reader, error) {
 }
 
 func (db *CustomDatabase) MetaData(ctx context.Context) (*maxminddb.Metadata, error) {
-	return db.db().MetaData(ctx)
+	meta, err := db.db().MetaData(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("patch %q: %w", db.source.LocalPath, err)
+	}
+	return meta, nil
 }
 
 func (db *CustomDatabase) Update(ctx context.Context, force bool) error {
