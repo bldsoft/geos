@@ -337,9 +337,6 @@ func (db *MultiMaxMindDB) MetaData(ctx context.Context) (*maxminddb.Metadata, er
 	var patchEpochs []uint
 	for _, child := range db.dbs[1:] {
 		meta, err := child.MetaData(ctx)
-		if errors.Is(err, ErrNoDatabases) {
-			continue
-		}
 		if err != nil {
 			log.FromContext(ctx).WarnWithFields(log.Fields{"err": err}, "failed to get db metadata")
 			continue
