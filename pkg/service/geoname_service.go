@@ -2,11 +2,15 @@ package service
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/bldsoft/geos/pkg/entity"
 )
 
-const maxSearchLimit = 100
+const (
+	maxSearchLimit = 100
+	maxGeoNameIDs  = 10_000
+)
 
 type GeoNameRepository interface {
 	Continents(ctx context.Context) []*entity.GeoNameContinent
@@ -45,15 +49,31 @@ func (s *GeoNameService) Continents(ctx context.Context) []*entity.GeoNameContin
 }
 
 func (s *GeoNameService) Countries(ctx context.Context, filter entity.GeoNameFilter) ([]*entity.GeoNameCountry, error) {
+	if err := validateGeoNameIDs(filter.GeoNameIDs); err != nil {
+		return nil, err
+	}
 	return s.GeoNameRepository.Countries(ctx, filter)
 }
 
 func (s *GeoNameService) Subdivisions(ctx context.Context, filter entity.GeoNameFilter) ([]*entity.GeoNameAdminSubdivision, error) {
+	if err := validateGeoNameIDs(filter.GeoNameIDs); err != nil {
+		return nil, err
+	}
 	return s.GeoNameRepository.Subdivisions(ctx, s.limited(filter))
 }
 
 func (s *GeoNameService) Cities(ctx context.Context, filter entity.GeoNameFilter) ([]*entity.GeoName, error) {
+	if err := validateGeoNameIDs(filter.GeoNameIDs); err != nil {
+		return nil, err
+	}
 	return s.GeoNameRepository.Cities(ctx, s.limited(filter))
+}
+
+func validateGeoNameIDs(ids []uint32) error {
+	if len(ids) > maxGeoNameIDs {
+		return fmt.Errorf("too many GeoNames IDs: maximum is %d", maxGeoNameIDs)
+	}
+	return nil
 }
 
 func (s *GeoNameService) limited(filter entity.GeoNameFilter) entity.GeoNameFilter {
