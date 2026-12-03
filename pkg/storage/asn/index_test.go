@@ -41,7 +41,8 @@ func TestIndexNumbersAndLimit(t *testing.T) {
 	require.Equal(t, uint32(15169), got[0].ASN)
 
 	got = idx.GetFiltered(entity.ASNFilter{})
-	require.GreaterOrEqual(t, len(got), 2)
+	require.Len(t, got, 3)
 	require.Equal(t, uint32(13335), got[0].ASN)
 	require.Equal(t, uint32(15169), got[1].ASN)
+	require.Equal(t, uint32(46562), got[2].ASN)
 }
