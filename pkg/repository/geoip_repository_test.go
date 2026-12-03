@@ -2,10 +2,13 @@ package repository
 
 import (
 	"context"
+	"encoding/csv"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -76,13 +79,13 @@ func TestMaxmindDBWithCachedCSVDumpUpdateReloadsLocalPatch(t *testing.T) {
 	writeTestCountryDB(t, dbPath)
 
 	patchPath := filepath.Join(dir, "country_patch.json")
-	writePatch := func(isoCode string, modTime time.Time) {
+	writePatch := func(isoCode string, geoNameID uint32, modTime time.Time) {
 		t.Helper()
-		body := `{"203.0.113.0/24": {"country": {"isoCode": "` + isoCode + `"}}}`
+		body := fmt.Sprintf(`{"203.0.113.0/24": {"country": {"isoCode": %q, "geoNameID": %d}}}`, isoCode, geoNameID)
 		require.NoError(t, os.WriteFile(patchPath, []byte(body), 0o644))
 		require.NoError(t, os.Chtimes(patchPath, modTime, modTime))
 	}
-	writePatch("DE", time.Now().Add(-2*time.Hour))
+	writePatch("DE", 2921044, time.Now().Add(-2*time.Hour))
 
 	db := openPatchedDB[entity.City](DBConfig{
 		LocalPath:       dbPath,
@@ -97,15 +100,31 @@ func TestMaxmindDBWithCachedCSVDumpUpdateReloadsLocalPatch(t *testing.T) {
 		return err == nil
 	}, 5*time.Second, 10*time.Millisecond)
 
+	csvCountryID := func() string {
+		t.Helper()
+
+		dump, err := db.CSV(ctx, false)
+		require.NoError(t, err)
+		rows, err := csv.NewReader(dump).ReadAll()
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
+		countryColumn := slices.Index(rows[0], "country_geoname_id")
+		require.NotEqual(t, -1, countryColumn)
+		require.Equal(t, "203.0.113.0/24", rows[1][0])
+		return rows[1][countryColumn]
+	}
+	require.Equal(t, "2921044", csvCountryID(), "CSV country before patch update")
+
 	addr := netip.MustParseAddr("203.0.113.7")
 	var country entity.City
 	require.NoError(t, db.Lookup(ctx, addr, &country))
 	require.Equal(t, "DE", country.Country.IsoCode)
 
-	writePatch("FR", time.Now().Add(2*time.Hour))
+	writePatch("FR", 3017382, time.Now().Add(2*time.Hour))
 	require.NoError(t, db.Update(ctx, false))
 
 	country = entity.City{}
 	require.NoError(t, db.Lookup(ctx, addr, &country))
 	require.Equal(t, "FR", country.Country.IsoCode)
+	require.Equal(t, "3017382", csvCountryID(), "CSV country after patch update")
 }

@@ -146,22 +146,21 @@ func TestMergedRawDataCachedUntilUpdate(t *testing.T) {
 			"country": {"isoCode": "US", "names": {"en": "United States"}}
 		}
 	}`)
-	base := &MaxmindDatabase{}
-	raw := append([]byte(nil), basePatch.dbRaw...)
-	base.reader.Store(basePatch.db)
-	base.dbRaw.Store(&raw)
-
+	ctx := context.Background()
 	dir := t.TempDir()
+	basePath := filepath.Join(dir, "base.mmdb")
+	require.NoError(t, os.WriteFile(basePath, basePatch.dbRaw, 0o644))
+	base, err := Open(ctx, source.NewMMDBSource(basePath, ""))
+	require.NoError(t, err)
 	patchPath := filepath.Join(dir, "city_patch.json")
 	require.NoError(t, os.WriteFile(patchPath, []byte(`{
 		"38.65.120.0/22": {
 			"country": {"isoCode": "VE", "names": {"en": "Venezuela"}}
 		}
 	}`), 0o644))
-	past := time.Now().Add(-2 * time.Hour)
-	require.NoError(t, os.Chtimes(patchPath, past, past))
+	initialMtime := time.Unix(1_750_000_000, 0)
+	require.NoError(t, os.Chtimes(patchPath, initialMtime, initialMtime))
 
-	ctx := context.Background()
 	custom := NewCustomDatabase(ctx, source.NewTSUpdatableFile(patchPath, ""))
 	db := NewPatchedDatabase(base).SetCustom(custom)
 
@@ -183,16 +182,25 @@ func TestMergedRawDataCachedUntilUpdate(t *testing.T) {
 			"country": {"isoCode": "US", "names": {"en": "United States"}}
 		}
 	}`), 0o644))
-	future := time.Now().Add(2 * time.Hour)
-	require.NoError(t, os.Chtimes(patchPath, future, future))
-	require.NoError(t, custom.Update(ctx, false))
-	db.invalidateMerged()
+	// Both patches share an MMDB build epoch because it has second precision.
+	updatedMtime := initialMtime.Add(500 * time.Millisecond)
+	require.NoError(t, os.Chtimes(patchPath, updatedMtime, updatedMtime))
+	require.NoError(t, db.Update(ctx, false))
 
 	third, err := db.RawData(ctx)
 	require.NoError(t, err)
-	require.Equal(t, before+2, db.mergeCount.Load())
 	thirdBytes, err := io.ReadAll(third)
 	require.NoError(t, err)
+	merged, err := maxminddb.OpenBytes(thirdBytes)
+	require.NoError(t, err)
+
+	addr := netip.MustParseAddr("38.65.120.8")
+	var lookup, exported entity.Country
+	require.NoError(t, db.Lookup(ctx, addr, &lookup))
+	require.Equal(t, "US", lookup.Country.IsoCode, "lookup after patch update")
+	require.NoError(t, merged.Lookup(addr).Decode(&exported))
+	require.Equal(t, "US", exported.Country.IsoCode, "exported MMDB country after patch update")
+	require.Equal(t, before+2, db.mergeCount.Load(), "merged cache was rebuilt")
 	require.NotEqual(t, firstBytes, thirdBytes)
 }
 

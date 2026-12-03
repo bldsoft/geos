@@ -63,6 +63,28 @@ func TestStoragePatchHonorsLimit(t *testing.T) {
 	require.Len(t, cities, 5)
 }
 
+type countingStorage struct {
+	Storage
+	cityCalls        int
+	subdivisionCalls int
+	countryCalls     int
+}
+
+func (s *countingStorage) Cities(ctx context.Context, filter entity.GeoNameFilter) ([]*entity.GeoName, error) {
+	s.cityCalls++
+	return s.Storage.Cities(ctx, filter)
+}
+
+func (s *countingStorage) Subdivisions(ctx context.Context, filter entity.GeoNameFilter) ([]*entity.GeoNameAdminSubdivision, error) {
+	s.subdivisionCalls++
+	return s.Storage.Subdivisions(ctx, filter)
+}
+
+func (s *countingStorage) Countries(ctx context.Context, filter entity.GeoNameFilter) ([]*entity.GeoNameCountry, error) {
+	s.countryCalls++
+	return s.Storage.Countries(ctx, filter)
+}
+
 func TestMultiStorageStopsWhenLimitIsFilled(t *testing.T) {
 	t.Parallel()
 
@@ -74,33 +96,39 @@ func TestMultiStorageStopsWhenLimitIsFilled(t *testing.T) {
 
 		return NewStoragePatch(records)
 	}
-	multi := NewMultiStorage(newPatch(3), newPatch(5))
+	first, second := newPatch(3), newPatch(5)
 	ctx := context.Background()
 
 	tests := []struct {
-		limit uint32
-		want  int
+		limit           uint32
+		want            int
+		wantSecondCalls int
 	}{
-		{limit: 0, want: 8},
-		{limit: 2, want: 2},
-		{limit: 3, want: 3},
-		{limit: 4, want: 4},
-		{limit: 8, want: 8},
-		{limit: 20, want: 8},
+		{limit: 0, want: 8, wantSecondCalls: 1},
+		{limit: 2, want: 2, wantSecondCalls: 0},
+		{limit: 3, want: 3, wantSecondCalls: 0},
+		{limit: 4, want: 4, wantSecondCalls: 1},
+		{limit: 8, want: 8, wantSecondCalls: 1},
+		{limit: 20, want: 8, wantSecondCalls: 1},
 	}
 	for _, tt := range tests {
+		later := &countingStorage{Storage: second}
+		multi := NewMultiStorage(first, later)
 		filter := entity.GeoNameFilter{Limit: tt.limit}
 
 		cities, err := multi.Cities(ctx, filter)
 		require.NoError(t, err)
 		require.Len(t, cities, tt.want, "cities, limit %d", tt.limit)
+		require.Equal(t, tt.wantSecondCalls, later.cityCalls, "second city source, limit %d", tt.limit)
 
 		subdivisions, err := multi.Subdivisions(ctx, filter)
 		require.NoError(t, err)
 		require.Len(t, subdivisions, tt.want, "subdivisions, limit %d", tt.limit)
+		require.Equal(t, tt.wantSecondCalls, later.subdivisionCalls, "second subdivision source, limit %d", tt.limit)
 
 		countries, err := multi.Countries(ctx, filter)
 		require.NoError(t, err)
 		require.Len(t, countries, tt.want, "countries, limit %d", tt.limit)
+		require.Equal(t, tt.wantSecondCalls, later.countryCalls, "second country source, limit %d", tt.limit)
 	}
 }
