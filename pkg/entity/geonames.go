@@ -29,11 +29,14 @@ func (f *GeoNameFilter) Match(e GeoNameEntity) bool {
 		return false
 	}
 
-	if len(f.CountryCodes) > 0 && !slices.Contains(f.CountryCodes, e.GetCountryCode()) {
-		return false
+	if len(f.CountryCodes) > 0 {
+		countryCode := e.GetCountryCode()
+		if !slices.ContainsFunc(f.CountryCodes, func(code string) bool { return strings.EqualFold(code, countryCode) }) {
+			return false
+		}
 	}
 
-	if len(f.NamePrefix) > 0 && !strings.HasPrefix(e.GetName(), f.NamePrefix) {
+	if len(f.NamePrefix) > 0 && !strings.HasPrefix(strings.ToLower(e.GetName()), strings.ToLower(f.NamePrefix)) {
 		return false
 	}
 
