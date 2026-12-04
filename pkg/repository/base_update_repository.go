@@ -48,6 +48,7 @@ type baseUpdateRepository struct {
 	autoUpdatePeriod time.Duration
 	updater          *updaterWithLastErr
 	inProgress       atomic.Bool
+	startAfter       <-chan struct{}
 }
 
 func NewBaseUpdateRepository(
@@ -91,6 +92,13 @@ func (r *baseUpdateRepository) update(ctx context.Context, opts updateOptions) e
 		defer r.inProgress.Store(false)
 		defer unlock()
 
+		if r.startAfter != nil {
+			select {
+			case <-r.startAfter:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		return utils.RunDatabaseUpdate(ctx, func() error {
 			return r.updater.Update(ctx, opts.force)
 		})

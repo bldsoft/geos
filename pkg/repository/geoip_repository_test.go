@@ -48,7 +48,7 @@ func TestOpenPatchedDBMissingPatchKeepsOptionalDBEnabled(t *testing.T) {
 		db := openPatchedDB[entity.ISP](DBConfig{
 			LocalPath:       dbPath,
 			PatchesLocation: filepath.Join(dir, "mistyped_patch.tar.gz"),
-		}, string(MaxmindDBTypeISP), dir, false)
+		}, string(MaxmindDBTypeISP), dir, false, nil)
 		synctest.Wait()
 
 		require.NotNil(t, db)
@@ -94,7 +94,7 @@ func TestMaxmindDBWithCachedCSVDumpUpdateReloadsLocalPatch(t *testing.T) {
 	db := openPatchedDB[entity.City](DBConfig{
 		LocalPath:       dbPath,
 		PatchesLocation: patchPath,
-	}, "country", dir, false)
+	}, "country", dir, false, nil)
 	require.NotNil(t, db)
 
 	ctx := context.Background()
@@ -165,5 +165,51 @@ func TestISPPatchRefreshesASNCatalog(t *testing.T) {
 		asns, err = repo.ASNs(ctx, entity.ASNFilter{})
 		require.NoError(t, err)
 		require.Empty(t, asns)
+	})
+}
+
+func TestColdCSVBuildWaitsForStartupLoads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		cityPath := filepath.Join(dir, "city.mmdb")
+		ispPath := filepath.Join(dir, "isp.mmdb")
+		writeTestCountryDB(t, cityPath)
+		writeTestISPDB(t, ispPath)
+
+		geoNamesAttemptDone := make(chan struct{})
+		repo := NewGeoIPRepository(GeoIPRepositoryConfig{
+			City:                           DBConfig{LocalPath: cityPath},
+			ISP:                            DBConfig{LocalPath: ispPath},
+			CSVDirPath:                     dir,
+			InitialGeoNamesLoadAttemptDone: geoNamesAttemptDone,
+		})
+		defer func() {
+			if geoNamesAttemptDone != nil {
+				close(geoNamesAttemptDone)
+			}
+		}()
+		ctx := t.Context()
+		repo.cityUpdater.lockFileName = filepath.Join(dir, "geoip_city.lock")
+		require.NoError(t, repo.StartUpdate(ctx, MaxmindDBTypeCity))
+		synctest.Wait()
+
+		asns, err := repo.ASNs(ctx, entity.ASNFilter{})
+		require.NoError(t, err)
+		require.Equal(t, []*entity.ASN{{ASN: 64500}}, asns)
+		_, err = repo.dbCity.CSV(ctx, true)
+		require.ErrorIs(t, err, ErrGeoIPCSVNotReady)
+		_, err = repo.dbISP.CSV(ctx, true)
+		require.ErrorIs(t, err, ErrGeoIPCSVNotReady)
+		require.True(t, repo.cityUpdater.IsInProgress())
+
+		close(geoNamesAttemptDone)
+		geoNamesAttemptDone = nil
+		synctest.Wait()
+
+		_, err = repo.dbCity.CSV(ctx, true)
+		require.NoError(t, err)
+		_, err = repo.dbISP.CSV(ctx, true)
+		require.NoError(t, err)
+		require.False(t, repo.cityUpdater.IsInProgress())
 	})
 }

@@ -14,13 +14,18 @@ import (
 var ErrASNNotReady = fmt.Errorf("asn catalog is %w", utils.ErrNotReady)
 
 type ASNStorage struct {
-	db      maxmind.Database
-	catalog atomic.Pointer[index]
+	db                     maxmind.Database
+	catalog                atomic.Pointer[index]
+	initialLoadAttemptDone chan struct{}
 }
 
 func NewASNStorage(ctx context.Context, db maxmind.Database, syncInit ...bool) *ASNStorage {
-	s := &ASNStorage{db: db}
+	s := &ASNStorage{
+		db:                     db,
+		initialLoadAttemptDone: make(chan struct{}),
+	}
 	initialize := func() {
+		defer close(s.initialLoadAttemptDone)
 		_ = utils.RunDatabaseUpdate(ctx, func() error {
 			s.fill(ctx)
 			return nil
@@ -32,6 +37,10 @@ func NewASNStorage(ctx context.Context, db maxmind.Database, syncInit ...bool) *
 		go initialize()
 	}
 	return s
+}
+
+func (s *ASNStorage) InitialLoadAttemptDone() <-chan struct{} {
+	return s.initialLoadAttemptDone
 }
 
 func (s *ASNStorage) fill(ctx context.Context) {
