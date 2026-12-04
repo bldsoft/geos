@@ -81,13 +81,32 @@ func (u *UpdatableFile[V]) Update(ctx context.Context, force bool) error {
 	return u.update(ctx, force)
 }
 
-func (u *UpdatableFile[V]) update(ctx context.Context, force bool) error {
-	if err := u.downloadTempFile(ctx, force); err != nil {
+func (u *UpdatableFile[V]) update(ctx context.Context, force bool) (err error) {
+	tmpPath := u.tmpFilePath()
+	if force {
+		_ = u.LocalFileRepository.Remove(ctx, tmpPath)
+	}
+
+	tmpFile, err := u.LocalFileRepository.CreateIfNotExists(ctx, tmpPath)
+	if err != nil {
+		if errors.Is(err, ErrFileExists) {
+			return utils.ErrUpdateInProgress
+		}
+		return fmt.Errorf("failed to create temporary file: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			removeErr := u.LocalFileRepository.Remove(context.WithoutCancel(ctx), tmpPath)
+			if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, fmt.Errorf("failed to remove temporary file: %w", removeErr))
+			}
+		}
+	}()
+
+	if err := u.downloadTempFile(ctx, tmpFile); err != nil {
 		return err
 	}
-	defer u.LocalFileRepository.Remove(ctx, u.tmpFilePath())
-
-	if err := u.LocalFileRepository.Rename(ctx, u.tmpFilePath(), u.LocalPath); err != nil {
+	if err := u.LocalFileRepository.Rename(ctx, tmpPath, u.LocalPath); err != nil {
 		return fmt.Errorf("failed to move temporary file: %w", err)
 	}
 
@@ -102,28 +121,24 @@ func (u *UpdatableFile[V]) updateInProgress(ctx context.Context) bool {
 	return exists
 }
 
-func (u *UpdatableFile[V]) downloadTempFile(ctx context.Context, force bool) error {
-	if force {
-		_ = u.LocalFileRepository.Remove(ctx, u.tmpFilePath())
-	}
-
-	tmpFile, err := u.LocalFileRepository.CreateIfNotExists(ctx, u.tmpFilePath())
-	if err != nil {
-		if errors.Is(err, ErrFileExists) {
-			return utils.ErrUpdateInProgress
+func (u *UpdatableFile[V]) downloadTempFile(ctx context.Context, tmpFile io.WriteCloser) (err error) {
+	defer func() {
+		if closeErr := tmpFile.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to close temporary file: %w", closeErr))
 		}
-		return fmt.Errorf("failed to create temporary file: %w", err)
-	}
-	defer tmpFile.Close()
+	}()
 
 	reader, err := u.RemoteFileRepository.Reader(ctx, u.RemoteURL)
 	if err != nil {
 		return err
 	}
-	defer reader.Close()
+	defer func() {
+		if closeErr := reader.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to close remote file: %w", closeErr))
+		}
+	}()
 
 	if _, err := io.Copy(tmpFile, reader); err != nil {
-		os.Remove(u.tmpFilePath())
 		return fmt.Errorf("failed to download file: %w", err)
 	}
 
