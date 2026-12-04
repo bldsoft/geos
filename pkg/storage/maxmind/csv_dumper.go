@@ -19,12 +19,12 @@ func NewCSVDumper[T CSVEntity](db Database) *MaxmindCSVDumper[T] {
 }
 
 func (db MaxmindCSVDumper[T]) WriteCSVTo(ctx context.Context, w io.Writer) error {
-	networks, err := db.Networks(ctx)
+	meta, err := db.MetaData(ctx)
 	if err != nil {
 		return err
 	}
 
-	meta, err := db.MetaData(ctx)
+	networks, err := csvNetworks(ctx, db.Database, meta)
 	if err != nil {
 		return err
 	}
@@ -44,13 +44,15 @@ func (db MaxmindCSVDumper[T]) WriteCSVTo(ctx context.Context, w io.Writer) error
 
 	var csvRow []string
 	first := true
-	for result := range networks {
-		if err := result.Err(); err != nil {
+	for network, err := range networks {
+		if err != nil {
 			return err
 		}
-		subnet := result.Prefix()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var record T
-		if err := result.Decode(&record); err != nil {
+		if err := network.Result.Decode(&record); err != nil {
 			return err
 		}
 		names, row, err := record.MarshalCSV()
@@ -67,7 +69,7 @@ func (db MaxmindCSVDumper[T]) WriteCSVTo(ctx context.Context, w io.Writer) error
 			csvRow = make([]string, len(header))
 			first = false
 		}
-		csvRow[0] = subnet.String()
+		csvRow[0] = network.prefix.String()
 		copy(csvRow[1:], row)
 		if err := writeRow(csvRow); err != nil {
 			return err
@@ -75,6 +77,9 @@ func (db MaxmindCSVDumper[T]) WriteCSVTo(ctx context.Context, w io.Writer) error
 	}
 
 	csvWriter.Flush()
+	if err := csvWriter.Error(); err != nil {
+		return err
+	}
 
 	log.FromContext(ctx).Debugf("CSV writing: 100%%")
 	return nil
