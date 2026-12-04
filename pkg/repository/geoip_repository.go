@@ -145,7 +145,7 @@ func NewGeoIPRepository(cfg GeoIPRepositoryConfig) *GeoIPRepository {
 		},
 	)
 	if res.dbISP != nil {
-		res.asns = asn.NewASNStorage(context.Background(), res.dbISP)
+		res.asns = asn.NewASNStorage(context.Background(), res.dbISP.PatchedDatabase)
 	}
 	return res
 }

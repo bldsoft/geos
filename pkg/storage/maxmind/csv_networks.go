@@ -19,46 +19,27 @@ type networkSpan struct {
 	maxminddb.Result
 }
 
-func csvNetworks(ctx context.Context, db Database, meta *maxminddb.Metadata) (iter.Seq2[csvNetwork, error], error) {
-	city := meta.DatabaseType == "GeoIP2-City" || meta.DatabaseType == "GeoLite2-City"
-	if patched, ok := db.(*PatchedDatabase); ok && city && meta.IPVersion == 6 && patched.custom != nil {
-		patches := patched.custom.db().dbs
-		if len(patches) > 0 {
-			return patchedCSVNetworks(ctx, patched.db, patches)
-		}
-	}
-
-	networks, err := db.Networks(ctx)
+func csvNetworks(ctx context.Context, db Database) (iter.Seq2[csvNetwork, error], error) {
+	spans, err := patchedNetworkSpans(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-
-	return func(yield func(csvNetwork, error) bool) {
-		for result := range networks {
-			if err := result.Err(); err != nil {
-				yield(csvNetwork{}, err)
-				return
-			}
-			if !yield(csvNetwork{prefix: result.Prefix(), Result: result}, nil) {
-				return
-			}
-		}
-	}, nil
-}
-
-func patchedCSVNetworks(ctx context.Context, base Database, patches []Database) (iter.Seq2[csvNetwork, error], error) {
-	baseNetworks, err := base.Networks(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	spans := networkSpans(baseNetworks)
-	for _, patch := range patches {
-		patchNetworks, err := patch.Networks(ctx)
+	if spans == nil {
+		records, err := databaseNetworkRecords(ctx, db)
 		if err != nil {
 			return nil, err
 		}
-		spans = overlayNetworkSpans(spans, networkSpans(patchNetworks))
+		return func(yield func(csvNetwork, error) bool) {
+			for record, err := range records {
+				if err != nil {
+					yield(csvNetwork{}, err)
+					return
+				}
+				if !yield(csvNetwork{prefix: record.Prefix(), Result: record}, nil) {
+					return
+				}
+			}
+		}, nil
 	}
 
 	return func(yield func(csvNetwork, error) bool) {
@@ -80,9 +61,65 @@ func patchedCSVNetworks(ctx context.Context, base Database, patches []Database) 
 	}, nil
 }
 
+// NetworkRecords yields effective records in address order. Result.Prefix is the source prefix.
+func NetworkRecords(ctx context.Context, db Database) (iter.Seq2[maxminddb.Result, error], error) {
+	spans, err := patchedNetworkSpans(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if spans == nil {
+		return databaseNetworkRecords(ctx, db)
+	}
+	return func(yield func(maxminddb.Result, error) bool) {
+		for span, err := range spans {
+			if !yield(span.Result, err) {
+				return
+			}
+		}
+	}, nil
+}
+
+func databaseNetworkRecords(ctx context.Context, db Database) (iter.Seq2[maxminddb.Result, error], error) {
+	networks, err := db.Networks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return func(yield func(maxminddb.Result, error) bool) {
+		for network := range networks {
+			err := network.Err()
+			if !yield(network, err) || err != nil {
+				return
+			}
+		}
+	}, nil
+}
+
+func patchedNetworkSpans(ctx context.Context, db Database) (iter.Seq2[networkSpan, error], error) {
+	patched, ok := db.(*PatchedDatabase)
+	if !ok || patched.custom == nil {
+		return nil, nil
+	}
+	patches := patched.custom.db().dbs
+	if len(patches) == 0 {
+		return nil, nil
+	}
+
+	base := patched.db.reader.Load()
+	ipv4Only := base.Metadata.IPVersion == 4
+	spans := networkSpans(base.Networks(), ipv4Only)
+	for _, patch := range patches {
+		patchNetworks, err := patch.Networks(ctx)
+		if err != nil {
+			return nil, err
+		}
+		spans = overlayNetworkSpans(spans, networkSpans(patchNetworks, ipv4Only))
+	}
+	return spans, nil
+}
+
 var ipv4Tree = netip.MustParsePrefix("::/96")
 
-func networkSpans(networks iter.Seq[maxminddb.Result]) iter.Seq2[networkSpan, error] {
+func networkSpans(networks iter.Seq[maxminddb.Result], ipv4Only bool) iter.Seq2[networkSpan, error] {
 	return func(yield func(networkSpan, error) bool) {
 		for result := range networks {
 			if err := result.Err(); err != nil {
@@ -96,6 +133,13 @@ func networkSpans(networks iter.Seq[maxminddb.Result]) iter.Seq2[networkSpan, er
 				addr := prefix.Addr().As16()
 				clear(addr[:12])
 				prefix = netip.PrefixFrom(netip.AddrFrom16(addr), prefix.Bits()+96)
+			} else if ipv4Only {
+				if !prefix.Overlaps(ipv4Tree) {
+					continue
+				}
+				if prefix.Bits() < ipv4Tree.Bits() {
+					prefix = ipv4Tree
+				}
 			}
 
 			if !yield(networkSpan{IPRange: netipx.RangeOfPrefix(prefix), Result: result}, nil) {

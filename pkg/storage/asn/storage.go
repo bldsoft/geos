@@ -63,13 +63,13 @@ func (s *ASNStorage) GetFiltered(ctx context.Context, filter entity.ASNFilter) (
 }
 
 func collectASNs(ctx context.Context, db maxmind.Database) ([]*entity.ASN, error) {
-	networks, err := db.Networks(ctx)
+	networks, err := maxmind.NetworkRecords(ctx, db)
 	if err != nil {
 		return nil, err
 	}
 	seen := make(map[uint32]string)
-	for result := range networks {
-		if err := result.Err(); err != nil {
+	for result, err := range networks {
+		if err != nil {
 			return nil, err
 		}
 		var rec entity.ISP

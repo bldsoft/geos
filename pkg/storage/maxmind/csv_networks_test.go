@@ -9,6 +9,8 @@ import (
 	"testing/quick"
 
 	"github.com/bldsoft/geos/pkg/entity"
+	"github.com/maxmind/mmdbwriter"
+	"github.com/maxmind/mmdbwriter/mmdbtype"
 	"github.com/oschwald/maxminddb-golang/v2"
 	"github.com/stretchr/testify/require"
 	"go4.org/netipx"
@@ -142,4 +144,143 @@ func TestPatchedCSVAgreesWithMergedMMDB(t *testing.T) {
 			require.Equal(t, []string{fields[0]}, actual, "IP %s", ip)
 		}
 	}
+}
+
+func TestPatchedISPCSV(t *testing.T) {
+	mixedPatch := map[string]mmdbtype.Map{
+		"198.18.0.2/31": {"isp": mmdbtype.String("patched IPv4")},
+		"2001:db8::/32": {"isp": mmdbtype.String("patched IPv6")},
+	}
+	for _, test := range []struct {
+		name      string
+		ipVersion int
+		patch     map[string]mmdbtype.Map
+		networks  [][2]string
+	}{
+		{
+			name:      "IPv4 base with mixed patch",
+			ipVersion: 4,
+			patch:     mixedPatch,
+			networks:  [][2]string{{"198.18.0.0/31", "base"}, {"198.18.0.2/31", "patched IPv4"}},
+		},
+		{
+			name:      "IPv6 base with mixed patch",
+			ipVersion: 6,
+			patch:     mixedPatch,
+			networks:  [][2]string{{"198.18.0.0/31", "base"}, {"198.18.0.2/31", "patched IPv4"}, {"2001:db8::/32", "patched IPv6"}},
+		},
+		{
+			name:      "IPv4 base with patch spanning both families",
+			ipVersion: 4,
+			patch:     map[string]mmdbtype.Map{"::/95": {"isp": mmdbtype.String("all IPv4 addresses")}},
+			networks:  [][2]string{{"0.0.0.0/0", "all IPv4 addresses"}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			base := csvTestDatabase(t, "GeoIP2-ISP", test.ipVersion, map[string]mmdbtype.Map{
+				"198.18.0.0/30": {"isp": mmdbtype.String("base")},
+			})
+			patch := csvTestDatabase(t, "GeoIP2-ISP", 6, test.patch)
+			rows := patchedCSVRows[entity.ISP](t, base, patch)
+			require.Len(t, rows, len(test.networks)+1)
+			require.Equal(t, []string{"network", "autonomous_system_organization", "ISP"}, rows[0][:3])
+			for i, expected := range test.networks {
+				require.Equal(t, expected, [2]string{rows[i+1][0], rows[i+1][2]})
+			}
+		})
+	}
+}
+
+func TestPatchedHostingCSV(t *testing.T) {
+	base := csvTestDatabase(t, "GeoIP2-Hosting", 6, map[string]mmdbtype.Map{
+		"198.18.0.0/30": entity.Hosting{Datacenter: "base", Domain: "base.example"}.ToMMDBType(),
+	})
+	patch := csvTestDatabase(t, "GeoIP2-Hosting", 6, map[string]mmdbtype.Map{
+		"198.18.0.2/31": entity.Hosting{Datacenter: "patch", Domain: "patch.example"}.ToMMDBType(),
+	})
+
+	require.Equal(t, [][]string{
+		{"network", "datacenter", "domain"},
+		{"198.18.0.0/31", "base", "base.example"},
+		{"198.18.0.2/31", "patch", "patch.example"},
+	}, patchedCSVRows[entity.Hosting](t, base, patch))
+}
+
+func TestPatchedNetworkRecords(t *testing.T) {
+	base := csvTestDatabase(t, "GeoIP2-ISP", 6, map[string]mmdbtype.Map{
+		"198.18.0.0/29":  {"autonomous_system_number": mmdbtype.Uint32(64500), "autonomous_system_organization": mmdbtype.String("base")},
+		"198.18.0.8/30":  {"autonomous_system_number": mmdbtype.Uint32(64501)},
+		"198.18.0.12/30": {"autonomous_system_number": mmdbtype.Uint32(64502)},
+	})
+	first := csvTestDatabase(t, "GeoIP2-ISP", 6, map[string]mmdbtype.Map{
+		"198.18.0.0/30": {"autonomous_system_number": mmdbtype.Uint32(64500), "autonomous_system_organization": mmdbtype.String("preferred")},
+		"198.18.0.8/30": {"isp": mmdbtype.String("unassigned")},
+	})
+	last := csvTestDatabase(t, "GeoIP2-ISP", 6, map[string]mmdbtype.Map{
+		"198.18.0.2/31": {"autonomous_system_number": mmdbtype.Uint32(64503)},
+	})
+	custom := &CustomDatabase{}
+	custom.base.Store(NewMultiMaxMindDB(first, last))
+	patched := NewPatchedDatabase(base).SetCustom(custom)
+
+	records, err := NetworkRecords(t.Context(), patched)
+	require.NoError(t, err)
+	var got []entity.ISP
+	for record, err := range records {
+		require.NoError(t, err)
+		var isp entity.ISP
+		require.NoError(t, record.Decode(&isp))
+		got = append(got, isp)
+	}
+	require.Equal(t, []entity.ISP{
+		{AutonomousSystemNumber: 64500, AutonomousSystemOrganization: "preferred"},
+		{AutonomousSystemNumber: 64503},
+		{AutonomousSystemNumber: 64500, AutonomousSystemOrganization: "base"},
+		{ISP: "unassigned"},
+		{AutonomousSystemNumber: 64502},
+	}, got)
+	require.Zero(t, patched.mergeCount.Load())
+	require.Zero(t, custom.db().mergeCount.Load())
+}
+
+func csvTestDatabase(t *testing.T, databaseType string, ipVersion int, records map[string]mmdbtype.Map) *MaxmindDatabase {
+	t.Helper()
+
+	tree, err := mmdbwriter.New(mmdbwriter.Options{
+		DatabaseType:            databaseType,
+		IPVersion:               ipVersion,
+		DisableIPv4Aliasing:     true,
+		IncludeReservedNetworks: true,
+	})
+	require.NoError(t, err)
+	for prefix, record := range records {
+		require.NoError(t, tree.Insert(prefixToNetIPNet(netip.MustParsePrefix(prefix)), record))
+	}
+
+	var buf bytes.Buffer
+	_, err = tree.WriteTo(&buf)
+	require.NoError(t, err)
+	data := buf.Bytes()
+	reader, err := maxminddb.OpenBytes(data)
+	require.NoError(t, err)
+	db := &MaxmindDatabase{}
+	db.reader.Store(reader)
+	db.dbRaw.Store(&data)
+	return db
+}
+
+func patchedCSVRows[T CSVEntity](t *testing.T, base *MaxmindDatabase, patch Database) [][]string {
+	t.Helper()
+
+	custom := &CustomDatabase{}
+	custom.base.Store(NewMultiMaxMindDB(patch))
+	patched := NewPatchedDatabase(base).SetCustom(custom)
+
+	var data bytes.Buffer
+	require.NoError(t, NewCSVDumper[T](patched).WriteCSVTo(t.Context(), &data))
+	require.Zero(t, patched.mergeCount.Load())
+
+	rows, err := csv.NewReader(&data).ReadAll()
+	require.NoError(t, err)
+	return rows
 }

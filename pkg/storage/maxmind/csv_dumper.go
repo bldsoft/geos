@@ -24,7 +24,7 @@ func (db MaxmindCSVDumper[T]) WriteCSVTo(ctx context.Context, w io.Writer) error
 		return err
 	}
 
-	networks, err := csvNetworks(ctx, db.Database, meta)
+	networks, err := csvNetworks(ctx, db.Database)
 	if err != nil {
 		return err
 	}

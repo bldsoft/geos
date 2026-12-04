@@ -132,3 +132,38 @@ func TestMaxmindDBWithCachedCSVDumpUpdateReloadsLocalPatch(t *testing.T) {
 	require.Equal(t, "FR", country.Country.IsoCode)
 	require.Equal(t, "3017382", csvCountryID(), "CSV country after patch update")
 }
+
+func TestISPPatchRefreshesASNCatalog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		cityPath := filepath.Join(dir, "city.mmdb")
+		ispPath := filepath.Join(dir, "isp.mmdb")
+		patchPath := filepath.Join(dir, "isp_patch.json")
+		writeTestCountryDB(t, cityPath)
+		writeTestISPDB(t, ispPath)
+
+		initialTime := time.Now().Add(-time.Hour)
+		require.NoError(t, os.WriteFile(patchPath, []byte(`{"198.51.100.0/24": {}}`), 0o644))
+		require.NoError(t, os.Chtimes(patchPath, initialTime, initialTime))
+		repo := NewGeoIPRepository(GeoIPRepositoryConfig{
+			City:       DBConfig{LocalPath: cityPath},
+			ISP:        DBConfig{LocalPath: ispPath, PatchesLocation: patchPath},
+			CSVDirPath: dir,
+		})
+		synctest.Wait()
+
+		ctx := t.Context()
+		asns, err := repo.ASNs(ctx, entity.ASNFilter{})
+		require.NoError(t, err)
+		require.Equal(t, []*entity.ASN{{ASN: 64500}}, asns)
+
+		updateTime := initialTime.Add(time.Minute)
+		require.NoError(t, os.WriteFile(patchPath, []byte(`{"203.0.113.0/24": {}}`), 0o644))
+		require.NoError(t, os.Chtimes(patchPath, updateTime, updateTime))
+		repo.ispUpdater.lockFileName = filepath.Join(dir, "geoip_isp.lock")
+		require.NoError(t, repo.ispUpdater.update(ctx, updateOptions{}))
+		asns, err = repo.ASNs(ctx, entity.ASNFilter{})
+		require.NoError(t, err)
+		require.Empty(t, asns)
+	})
+}
