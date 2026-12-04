@@ -50,7 +50,6 @@ func NewJSONRecordReader(r io.Reader) (recordReader *JSONRecordReader, err error
 			return nil, err
 		}
 		record.Data = value.ToMMDBType()
-		// record.Data = toMMDBType(value).(mmdbtype.Map)
 		records = append(records, record)
 	}
 

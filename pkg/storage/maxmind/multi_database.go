@@ -224,58 +224,39 @@ func (db *MultiMaxMindDB) merge(ctx context.Context) ([]byte, error) {
 	currentNode, totalNodes := 0, db.totalNodes(ctx)
 	percent := (totalNodes / 100) + 1
 
-	type networkNode struct {
-		network netip.Prefix
-		data    map[string]any
-	}
 	const bufSize = 1000
-	readedNodeC := make(chan networkNode, bufSize)
-	convertedNodeC := make(chan MMDBRecord, bufSize)
+	records := make(chan MMDBRecord, bufSize)
 
 	var eg errgroup.Group
-	eg.Go(func() (err error) {
-		defer close(readedNodeC)
+	eg.Go(func() error {
+		defer close(records)
 		for i := range db.dbs {
 			dbReader, err := db.dbReader(ctx, i)
 			if err != nil {
 				return err
 			}
 
-			// SkipAliasedNetworks is now a default behavior
+			decoder := mmdbtype.NewUnmarshaler()
 			for network := range dbReader.Networks() {
 				if err := network.Err(); err != nil {
 					return err
 				}
 
-				var node networkNode
-				node.data = make(map[string]any)
-				err := network.Decode(&node.data)
-				if err != nil {
+				decoder.Clear()
+				if err := network.Decode(decoder); err != nil {
 					return err
 				}
-				node.network = network.Prefix()
-				readedNodeC <- node
+				data, _ := decoder.Result().(mmdbtype.Map)
+				records <- MMDBRecord{Network: network.Prefix(), Data: data}
 			}
 		}
 
 		return nil
 	})
 
-	eg.Go(func() (err error) {
-		defer close(convertedNodeC)
-		for node := range readedNodeC {
-			var rec MMDBRecord
-			rec.Network = node.network
-			rec.Data, _ = toMMDBType(node.data).(mmdbtype.Map)
-			convertedNodeC <- rec
-		}
-		return nil
-	})
-
 	eg.Go(func() error {
-		for convertedNode := range convertedNodeC {
-			err = tree.InsertFunc(prefixToNetIPNet(convertedNode.Network), inserter.ReplaceWith(convertedNode.Data))
-			if err != nil {
+		for record := range records {
+			if err := tree.InsertFunc(prefixToNetIPNet(record.Network), inserter.ReplaceWith(record.Data)); err != nil {
 				log.FromContext(ctx).WarnWithFields(log.Fields{"err": err}, "failed to insert network")
 				continue
 			}

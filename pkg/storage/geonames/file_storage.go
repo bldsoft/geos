@@ -4,16 +4,13 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"time"
 
 	"github.com/bldsoft/geos/pkg/entity"
 	"github.com/bldsoft/geos/pkg/storage/source"
 	"github.com/bldsoft/geos/pkg/utils"
-	"github.com/bldsoft/gost/log"
 	"github.com/mkrou/geonames"
 )
 
-const initRetryInterval = time.Minute
 const fallbackGeonamesDir = "/etc/geos/geonames" // hardcoded in docker image
 
 var (
@@ -28,35 +25,20 @@ type geonameIndex[T entity.GeoNameEntity] interface {
 type geonameEntityStorage[T entity.GeoNameEntity] struct {
 	collection []T
 	index      geonameIndex[T]
-
-	fillCollectionCallback func(parser geonames.Parser) ([]T, error)
 }
 
-func newGeonameEntityStorage[T entity.GeoNameEntity](ctx context.Context, file *source.TSUpdatableFile, fillCollectionCallback func(parser geonames.Parser) ([]T, error)) *geonameEntityStorage[T] {
-	s := &geonameEntityStorage[T]{
-		index:                  &index[T]{},
-		fillCollectionCallback: fillCollectionCallback,
-	}
-	s.init(ctx, file)
-	return s
-}
-
-func (s *geonameEntityStorage[T]) init(ctx context.Context, file *source.TSUpdatableFile) {
+func newGeonameEntityStorage[T entity.GeoNameEntity](ctx context.Context, file *source.TSUpdatableFile, fill func(geonames.Parser) ([]T, error)) (*geonameEntityStorage[T], error) {
 	parser := geonames.Parser(func(filename string) (io.ReadCloser, error) {
 		return file.Reader(ctx)
 	})
-
-	ticker := time.NewTicker(initRetryInterval)
-	defer ticker.Stop()
-	for ; true; <-ticker.C {
-		var err error
-		s.collection, err = s.fillCollectionCallback(parser)
-		if err == nil {
-			s.index.Init(s.collection)
-			break
-		}
-		log.FromContext(ctx).ErrorWithFields(log.Fields{"err": err}, "Failed to load GeoNames dump")
+	collection, err := fill(parser)
+	if err != nil {
+		return nil, fmt.Errorf("load %s: %w", file.LocalPath, err)
 	}
+
+	idx := &index[T]{}
+	idx.Init(collection)
+	return &geonameEntityStorage[T]{collection: collection, index: idx}, nil
 }
 
 func (s *geonameEntityStorage[T]) GetEntities(ctx context.Context, filter entity.GeoNameFilter) ([]T, error) {

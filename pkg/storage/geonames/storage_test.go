@@ -1,0 +1,130 @@
+package geonames
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/bldsoft/geos/pkg/entity"
+	"github.com/bldsoft/geos/pkg/storage/source"
+	"github.com/bldsoft/geos/pkg/utils"
+	"github.com/stretchr/testify/require"
+)
+
+func TestFailedInitialLoadReleasesDatabaseSlotBeforeRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		dumps := source.NewGeoNamesSource(t.TempDir())
+		writeGeoNamesTestDumps(t, dumps, []byte("invalid zip"), time.Unix(100, 0))
+
+		storage := NewStorage(ctx, dumps)
+		select {
+		case <-storage.InitialLoadAttemptDone():
+		case <-time.After(time.Second):
+			t.Fatal("initial load did not finish")
+		}
+		_, err := storage.Cities(ctx, entity.GeoNameFilter{})
+		require.ErrorIs(t, err, ErrGeoNameNotReady)
+
+		acquireCtx, release := context.WithTimeout(ctx, time.Second)
+		defer release()
+		require.NoError(t, utils.RunDatabaseUpdate(acquireCtx, func() error { return nil }))
+
+		require.NoError(t, os.WriteFile(dumps.Cities500File.LocalPath, geoNamesTestCityZip(t, "Recovered"), 0o644))
+		time.Sleep(initialLoadRetryInterval)
+		synctest.Wait()
+		cities, err := storage.Cities(ctx, entity.GeoNameFilter{})
+		require.NoError(t, err)
+		require.Len(t, cities, 1)
+		require.Equal(t, "Recovered", cities[0].Name)
+	})
+}
+
+func TestRefreshRetriesDownloadedGeoNamesDumpAfterParseFailure(t *testing.T) {
+	ctx := t.Context()
+	dumps := source.NewGeoNamesSource(t.TempDir())
+	initialVersion := time.Unix(100, 0)
+	writeGeoNamesTestDumps(t, dumps, geoNamesTestCityZip(t, "Original"), initialVersion)
+
+	dumps.CountriesFile.RemoteURL = ""
+	dumps.AdminDivisionsFile.RemoteURL = ""
+	remote := &geoNamesTestRemote{version: time.Unix(200, 0)}
+	dumps.Cities500File.RemoteFileRepository = remote
+	storage := NewStorage(ctx, dumps, true)
+
+	refresh := func() error {
+		return utils.RunDatabaseUpdate(ctx, func() error {
+			return storage.Update(ctx, false)
+		})
+	}
+	require.Error(t, refresh())
+	require.Equal(t, 1, remote.downloads)
+	version, err := storage.CurrentVersion(ctx)
+	require.NoError(t, err)
+	require.True(t, version.Time().Equal(initialVersion))
+	update, err := storage.CheckUpdates(ctx)
+	require.NoError(t, err)
+	require.Equal(t, version, update.CurrentVersion)
+	cities, err := storage.Cities(ctx, entity.GeoNameFilter{})
+	require.NoError(t, err)
+	require.Len(t, cities, 1)
+	require.Equal(t, "Original", cities[0].Name)
+
+	require.NoError(t, os.WriteFile(dumps.Cities500File.LocalPath, geoNamesTestCityZip(t, "Recovered"), 0o644))
+	require.NoError(t, refresh())
+	require.Equal(t, 1, remote.downloads)
+	cities, err = storage.Cities(ctx, entity.GeoNameFilter{})
+	require.NoError(t, err)
+	require.Len(t, cities, 1)
+	require.Equal(t, "Recovered", cities[0].Name)
+	version, err = storage.CurrentVersion(ctx)
+	require.NoError(t, err)
+	diskVersion, err := dumps.CurrentVersion(ctx)
+	require.NoError(t, err)
+	require.Equal(t, diskVersion, version)
+}
+
+func writeGeoNamesTestDumps(t *testing.T, dumps *source.GeoNamesSource, cities []byte, version time.Time) {
+	t.Helper()
+	for _, path := range []string{dumps.CountriesFile.LocalPath, dumps.AdminDivisionsFile.LocalPath} {
+		require.NoError(t, os.WriteFile(path, nil, 0o644))
+		require.NoError(t, os.Chtimes(path, version, version))
+	}
+	require.NoError(t, os.WriteFile(dumps.Cities500File.LocalPath, cities, 0o644))
+	require.NoError(t, os.Chtimes(dumps.Cities500File.LocalPath, version, version))
+}
+
+func geoNamesTestCityZip(t *testing.T, name string) []byte {
+	t.Helper()
+	var contents bytes.Buffer
+	archive := zip.NewWriter(&contents)
+	file, err := archive.Create("cities500.txt")
+	require.NoError(t, err)
+	_, err = fmt.Fprintf(file, "1\t%s\t%s\t\t0\t0\tP\tPPL\tUS\t\t\t\t\t\t1000\t0\t0\tUTC\t2000-01-01\n", name, name)
+	require.NoError(t, err)
+	require.NoError(t, archive.Close())
+	return contents.Bytes()
+}
+
+type geoNamesTestRemote struct {
+	source.ReadFileRepository
+	version   time.Time
+	downloads int
+}
+
+func (r *geoNamesTestRemote) Reader(context.Context, string) (io.ReadCloser, error) {
+	r.downloads++
+	return io.NopCloser(strings.NewReader("invalid downloaded ZIP")), nil
+}
+
+func (r *geoNamesTestRemote) LastModified(context.Context, string) (time.Time, error) {
+	return r.version, nil
+}
