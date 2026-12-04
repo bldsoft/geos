@@ -26,8 +26,6 @@ type GeoNameRepository struct {
 	cfg     StorageConfig
 	storage *geonames.PatchedStorage
 
-	storageUpdater *updaterWithLastErr
-
 	*baseUpdateRepository
 	checkUpdatesSF singleflight.Group
 }
@@ -50,14 +48,13 @@ func NewGeoNamesRepository(config StorageConfig) *GeoNameRepository {
 	}
 
 	res := &GeoNameRepository{
-		cfg:            config,
-		storage:        storage,
-		storageUpdater: newUpdaterWithLastErr(storage.Update),
+		cfg:     config,
+		storage: storage,
 	}
 	res.baseUpdateRepository = NewBaseUpdateRepository(
 		"geonames.lock",
 		config.AutoUpdatePeriod,
-		res.storageUpdater.Update,
+		storage.Update,
 	)
 	return res
 }

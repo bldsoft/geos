@@ -20,10 +20,16 @@ type ASNStorage struct {
 
 func NewASNStorage(ctx context.Context, db maxmind.Database, syncInit ...bool) *ASNStorage {
 	s := &ASNStorage{db: db}
+	initialize := func() {
+		_ = utils.RunDatabaseUpdate(ctx, func() error {
+			s.fill(ctx)
+			return nil
+		})
+	}
 	if len(syncInit) > 0 && syncInit[0] {
-		s.fill(ctx)
+		initialize()
 	} else {
-		go s.fill(ctx)
+		go initialize()
 	}
 	return s
 }

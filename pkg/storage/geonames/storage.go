@@ -6,6 +6,7 @@ import (
 
 	"github.com/bldsoft/geos/pkg/entity"
 	"github.com/bldsoft/geos/pkg/storage/source"
+	"github.com/bldsoft/geos/pkg/utils"
 	"github.com/bldsoft/gost/utils/errgroup"
 	"github.com/mkrou/geonames"
 	"github.com/mkrou/geonames/models"
@@ -47,11 +48,17 @@ func NewStorage(ctx context.Context, source *source.GeoNamesSource, syncInit ...
 	s := &GeoNameStorage{
 		source: source,
 	}
+	initialize := func() {
+		_ = utils.RunDatabaseUpdate(ctx, func() error {
+			s.fill(ctx)
+			return nil
+		})
+	}
 
 	if len(syncInit) > 0 && syncInit[0] {
-		s.fill(ctx)
+		initialize()
 	} else {
-		go s.fill(ctx)
+		go initialize()
 	}
 
 	return s

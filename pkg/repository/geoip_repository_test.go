@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxmind/mmdbwriter"
@@ -39,20 +40,23 @@ func writeTestISPDB(t *testing.T, path string) {
 }
 
 func TestOpenPatchedDBMissingPatchKeepsOptionalDBEnabled(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "isp.mmdb")
-	writeTestISPDB(t, dbPath)
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "isp.mmdb")
+		writeTestISPDB(t, dbPath)
 
-	db := openPatchedDB[entity.ISP](DBConfig{
-		LocalPath:       dbPath,
-		PatchesLocation: filepath.Join(dir, "mistyped_patch.tar.gz"),
-	}, string(MaxmindDBTypeISP), dir, false)
+		db := openPatchedDB[entity.ISP](DBConfig{
+			LocalPath:       dbPath,
+			PatchesLocation: filepath.Join(dir, "mistyped_patch.tar.gz"),
+		}, string(MaxmindDBTypeISP), dir, false)
+		synctest.Wait()
 
-	require.NotNil(t, db)
-	var isp entity.ISP
-	require.NoError(t, db.Lookup(context.Background(), netip.MustParseAddr("203.0.113.7"), &isp))
-	require.Equal(t, "test isp", isp.ISP)
-	require.EqualValues(t, 64500, isp.AutonomousSystemNumber)
+		require.NotNil(t, db)
+		var isp entity.ISP
+		require.NoError(t, db.Lookup(t.Context(), netip.MustParseAddr("203.0.113.7"), &isp))
+		require.Equal(t, "test isp", isp.ISP)
+		require.EqualValues(t, 64500, isp.AutonomousSystemNumber)
+	})
 }
 
 func writeTestCountryDB(t *testing.T, path string) {

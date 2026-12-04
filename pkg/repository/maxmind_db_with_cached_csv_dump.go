@@ -60,7 +60,13 @@ func (db *maxmindDBWithCachedCSVDump) initCSVDump(ctx context.Context) {
 
 	log.FromContext(ctx).InfoWithFields(log.Fields{"err": err}, "Failed to open GeoIP dump")
 	go func() {
-		if err := db.updateDump(ctx, true); err != nil {
+		err := utils.RunDatabaseUpdate(ctx, func() error {
+			if db.archivedCSVWithNamesDump.Load() != nil {
+				return nil
+			}
+			return db.updateDump(ctx, true)
+		})
+		if err != nil {
 			log.FromContext(ctx).InfoWithFields(log.Fields{"err": err}, "Failed to update GeoIP dump")
 		}
 	}()
