@@ -67,8 +67,9 @@ func (idx *index[T]) GetFiltered(filter entity.GeoNameFilter) (res []T) {
 	case len(filter.CountryCodes) == 0 && len(filter.NamePrefix) == 0:
 		return idx.collection
 	case len(filter.CountryCodes) > 0 && len(filter.NamePrefix) > 0:
+		collectionRanges := idx.rangesByCountryCodes(filter.CountryCodes...)
 		for _, index := range idx.indexesByNamePrefix(filter.NamePrefix) {
-			for _, rng := range idx.rangesByCountryCodes(filter.CountryCodes...) {
+			for _, rng := range collectionRanges {
 				if rng.contains(index) {
 					res = append(res, idx.collection[index])
 				}
