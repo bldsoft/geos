@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bldsoft/geos/pkg/utils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -75,6 +76,45 @@ func TestUpdateCanRetryAfterDownloadFailure(t *testing.T) {
 			require.Equal(t, newUpdateContents, string(got))
 		})
 	}
+}
+
+func TestReaderDoesNotRemoveActiveDownload(t *testing.T) {
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	file := newUpdateTestFile(t, func() (*http.Response, error) {
+		select {
+		case <-started:
+			return nil, errors.New("competing download")
+		default:
+			close(started)
+			<-finish
+			body := io.NopCloser(strings.NewReader(newUpdateContents))
+			return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+		}
+	})
+	require.NoError(t, os.Remove(file.LocalPath))
+	require.NoError(t, os.WriteFile(file.tmpFilePath(), []byte("interrupted download"), 0o600))
+
+	updateDone := make(chan error, 1)
+	go func() { updateDone <- file.Update(t.Context(), true) }()
+	select {
+	case <-started:
+	case err := <-updateDone:
+		t.Fatalf("download returned before reading the remote body: %v", err)
+	}
+
+	reader, readErr := file.Reader(t.Context())
+	if reader != nil {
+		t.Cleanup(func() { _ = reader.Close() })
+	}
+	close(finish)
+
+	require.NoError(t, <-updateDone)
+	require.ErrorIs(t, readErr, utils.ErrUpdateInProgress)
+	require.NoFileExists(t, file.tmpFilePath())
+	got, err := os.ReadFile(file.LocalPath)
+	require.NoError(t, err)
+	require.Equal(t, newUpdateContents, string(got))
 }
 
 func newUpdateTestFile(t *testing.T, get func() (*http.Response, error)) *TSUpdatableFile {

@@ -44,16 +44,12 @@ func (u *updaterWithLastErr) Update(ctx context.Context, force bool) error {
 	return nil
 }
 
-type updateOptions struct {
-	force bool
-	async bool
-}
-
 type baseUpdateRepository struct {
 	source.LocalFileRepository
 	lockFileName     string
 	autoUpdatePeriod time.Duration
 	updater          *updaterWithLastErr
+	updateSlot       chan struct{}
 }
 
 func NewBaseUpdateRepository(
@@ -65,39 +61,41 @@ func NewBaseUpdateRepository(
 		lockFileName:     lockFileName,
 		autoUpdatePeriod: autoUpdatePeriod,
 		updater:          newUpdaterWithLastErr(update),
+		updateSlot:       make(chan struct{}, 1),
 	}
 }
 
 func (r *baseUpdateRepository) StartUpdate(ctx context.Context) error {
-	return r.update(ctx, updateOptions{force: false, async: true})
+	return r.update(ctx, true)
 }
 
-func (r *baseUpdateRepository) update(ctx context.Context, opts updateOptions) error {
-	close := func() {
-		_ = r.LocalFileRepository.Remove(ctx, r.lockFileName)
+func (r *baseUpdateRepository) update(ctx context.Context, async bool) error {
+	select {
+	case r.updateSlot <- struct{}{}:
+	default:
+		return utils.ErrUpdateInProgress
 	}
-	if !opts.force {
-		ok, unlock, err := r.TryLock(ctx, r.lockFileName)
+
+	ok, unlock, err := r.TryLock(ctx, r.lockFileName)
+	if !ok {
+		<-r.updateSlot
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return utils.ErrUpdateInProgress
-		}
-		close = unlock
+		return utils.ErrUpdateInProgress
 	}
 
-	if !opts.async {
-		defer close()
-		return r.updater.Update(ctx, opts.force)
+	run := func(ctx context.Context) error {
+		defer func() { <-r.updateSlot }()
+		defer unlock()
+		return r.updater.Update(ctx, false)
+	}
+	if !async {
+		return run(ctx)
 	}
 
 	var eg errgroup.Group
-	eg.Go(func() error {
-		defer close()
-		ctx = context.WithoutCancel(ctx)
-		return r.updater.Update(ctx, opts.force)
-	})
+	eg.Go(func() error { return run(context.WithoutCancel(ctx)) })
 	return nil
 }
 
@@ -117,20 +115,39 @@ func (r *baseUpdateRepository) isInterrupted(ctx context.Context) bool {
 	return ok
 }
 
-func (r *baseUpdateRepository) Run(ctx context.Context) error {
-	if r.isInterrupted(ctx) {
-		ticker := time.NewTicker(time.Minute)
-		for {
-			err := r.update(ctx, updateOptions{force: true, async: false})
-			if err == nil {
-				break
-			}
-			select {
-			case <-ticker.C:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+func (r *baseUpdateRepository) recoverInterruptedUpdate(ctx context.Context) error {
+	select {
+	case r.updateSlot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-r.updateSlot }()
+
+	if !r.isInterrupted(ctx) {
+		return nil
+	}
+
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
+		if err := r.updater.Update(ctx, true); err == nil {
+			_ = r.LocalFileRepository.Remove(ctx, r.lockFileName)
+			return nil
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (r *baseUpdateRepository) Run(ctx context.Context) error {
+	if err := r.recoverInterruptedUpdate(ctx); err != nil {
+		return err
 	}
 
 	if r.autoUpdatePeriod == 0 {
@@ -138,10 +155,11 @@ func (r *baseUpdateRepository) Run(ctx context.Context) error {
 	}
 
 	ticker := time.NewTicker(r.autoUpdatePeriod)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			err := r.update(ctx, updateOptions{force: false, async: false})
+			err := r.update(ctx, false)
 			if err != nil {
 				log.FromContext(ctx).ErrorfWithFields(log.Fields{
 					"err": err,

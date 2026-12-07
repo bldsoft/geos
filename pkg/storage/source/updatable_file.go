@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/bldsoft/geos/pkg/utils"
 	"github.com/bldsoft/gost/log"
@@ -23,6 +24,7 @@ type UpdatableFile[V Comparable[V]] struct {
 	RemoteFileRepository ReadFileRepository
 
 	VersionFunc func(ctx context.Context, path string, rep ReadFileRepository) (V, error)
+	updateMu    sync.Mutex
 }
 
 func NewUpdatableFile[V Comparable[V]](
@@ -53,6 +55,19 @@ func (u *UpdatableFile[V]) Reader(ctx context.Context) (io.ReadCloser, error) {
 		return nil, fmt.Errorf("open %q: %w", u.LocalPath, err)
 	}
 
+	if !u.updateMu.TryLock() {
+		return nil, fmt.Errorf("failed to update file: %w", utils.ErrUpdateInProgress)
+	}
+	defer u.updateMu.Unlock()
+
+	reader, err = u.LocalFileRepository.Reader(ctx, u.LocalPath)
+	if err == nil {
+		return reader, nil
+	}
+	if !errors.Is(err, ErrFileNotExists) {
+		return nil, fmt.Errorf("failed to open local file: %w", err)
+	}
+
 	log.FromContext(ctx).Info("Local file missing, starting download")
 
 	if err := u.update(ctx, true); err != nil {
@@ -75,6 +90,11 @@ func (u *UpdatableFile[V]) RemoteVersion(ctx context.Context) (V, error) {
 }
 
 func (u *UpdatableFile[V]) Update(ctx context.Context, force bool) error {
+	if !u.updateMu.TryLock() {
+		return utils.ErrUpdateInProgress
+	}
+	defer u.updateMu.Unlock()
+
 	if need, err := u.needUpdate(ctx); !need || err != nil {
 		return err
 	}
