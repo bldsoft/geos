@@ -56,15 +56,19 @@ type GeoNameStorage struct {
 }
 
 func NewStorage(ctx context.Context, source *source.GeoNamesSource, syncInit ...bool) *GeoNameStorage {
+	return newStorage(ctx, source, fallbackGeonamesDir, len(syncInit) > 0 && syncInit[0])
+}
+
+func newStorage(ctx context.Context, source *source.GeoNamesSource, bundledDir string, syncInit bool) *GeoNameStorage {
 	s := &GeoNameStorage{
 		source:                 source,
 		initialLoadAttemptDone: make(chan struct{}),
 	}
 
-	if len(syncInit) > 0 && syncInit[0] {
-		s.initialize(ctx)
+	if syncInit {
+		s.initialize(ctx, bundledDir)
 	} else {
-		go s.initialize(ctx)
+		go s.initialize(ctx, bundledDir)
 	}
 
 	return s
@@ -74,18 +78,20 @@ func (s *GeoNameStorage) InitialLoadAttemptDone() <-chan struct{} {
 	return s.initialLoadAttemptDone
 }
 
-func (s *GeoNameStorage) initialize(ctx context.Context) {
-	attempt := func() error {
-		return utils.RunDatabaseUpdate(ctx, func() error {
-			if s.snapshot.Load() != nil {
-				return nil
-			}
-			return s.fill(ctx)
-		})
+func (s *GeoNameStorage) initialize(ctx context.Context, bundledDir string) {
+	if err := s.seedBundledDumps(ctx, bundledDir); err != nil {
+		log.FromContext(ctx).WarnWithFields(log.Fields{"err": err}, "Failed to seed bundled GeoNames dumps")
 	}
 
-	err := attempt()
+	missing, err := s.missingDumps(ctx)
+	if err == nil && len(missing) == 0 {
+		err = s.loadInitial(ctx)
+	}
 	close(s.initialLoadAttemptDone)
+
+	if err == nil && len(missing) > 0 {
+		err = s.downloadAndLoadInitial(ctx)
+	}
 	for err != nil && ctx.Err() == nil {
 		log.FromContext(ctx).ErrorWithFields(log.Fields{"err": err}, "Failed to load GeoNames dump")
 		backoff := time.NewTimer(initialLoadRetryInterval)
@@ -94,9 +100,25 @@ func (s *GeoNameStorage) initialize(ctx context.Context) {
 			backoff.Stop()
 			return
 		case <-backoff.C:
-			err = attempt()
+			err = s.downloadAndLoadInitial(ctx)
 		}
 	}
+}
+
+func (s *GeoNameStorage) downloadAndLoadInitial(ctx context.Context) error {
+	if err := s.downloadMissingDumps(ctx); err != nil {
+		return err
+	}
+	return s.loadInitial(ctx)
+}
+
+func (s *GeoNameStorage) loadInitial(ctx context.Context) error {
+	return utils.RunDatabaseUpdate(ctx, func() error {
+		if s.snapshot.Load() != nil {
+			return nil
+		}
+		return s.fill(ctx)
+	})
 }
 
 func (s *GeoNameStorage) fill(ctx context.Context) error {
@@ -264,6 +286,16 @@ func (s *GeoNameStorage) CurrentVersion(_ context.Context) (source.ModTimeVersio
 }
 
 func (s *GeoNameStorage) Update(ctx context.Context, force bool) error {
+	if s.snapshot.Load() == nil {
+		missing, err := s.missingDumps(ctx)
+		if err != nil {
+			return err
+		}
+		if len(missing) > 0 {
+			return ErrGeoNameNotReady
+		}
+	}
+
 	update, err := s.source.CheckUpdates(ctx)
 	if err != nil {
 		return err

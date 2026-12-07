@@ -11,8 +11,6 @@ import (
 	"github.com/mkrou/geonames"
 )
 
-const fallbackGeonamesDir = "/etc/geos/geonames" // hardcoded in docker image
-
 var (
 	ErrGeoNameNotReady = fmt.Errorf("geoname csv dump is %w", utils.ErrNotReady)
 	ErrGeoNameDisabled = fmt.Errorf("geoname csv dump is %w", utils.ErrDisabled)
@@ -29,7 +27,7 @@ type geonameEntityStorage[T entity.GeoNameEntity] struct {
 
 func newGeonameEntityStorage[T entity.GeoNameEntity](ctx context.Context, file *source.TSUpdatableFile, fill func(geonames.Parser) ([]T, error)) (*geonameEntityStorage[T], error) {
 	parser := geonames.Parser(func(filename string) (io.ReadCloser, error) {
-		return file.Reader(ctx)
+		return file.LocalFileRepository.Reader(ctx, file.LocalPath)
 	})
 	collection, err := fill(parser)
 	if err != nil {
