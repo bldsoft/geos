@@ -43,7 +43,10 @@ const (
 	MaxmindDBTypeHosting MaxmindDBType = "hosting"
 )
 
-func openPatchedDB[T maxmind.CSVEntity](
+func openPatchedDB[T interface {
+	maxmind.CSVEntity
+	maxmind.PatchEntity
+}](
 	conf DBConfig, customPrefix, csvDumpDir string, required bool, initialLoadsDone <-chan struct{},
 ) *maxmindDBWithCachedCSVDump {
 	logger := log.Logger.WithFields(log.Fields{"db": customPrefix})
@@ -70,7 +73,7 @@ func openPatchedDB[T maxmind.CSVEntity](
 		patchesSource, err := source.OpenPatchFile(conf.PatchesLocation, filepath.Dir(conf.LocalPath), customPrefix)
 		switch {
 		case err == nil:
-			customDB := maxmind.NewCustomDatabase(ctx, patchesSource)
+			customDB := maxmind.NewCustomDatabase(ctx, patchesSource, maxmind.JSONPatchDecoder[T]{})
 			patchedDB = patchedDB.SetCustom(customDB)
 		case required:
 			logger.Fatalf("Failed to open patch source: %s", err)

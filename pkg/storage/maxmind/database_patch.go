@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"maps"
 	"net/netip"
 	"path/filepath"
+	"slices"
+	"strings"
 
+	"github.com/bldsoft/geos/pkg/entity"
 	"github.com/bldsoft/geos/pkg/storage/source"
 	"github.com/bldsoft/geos/pkg/utils"
 	"github.com/maxmind/mmdbwriter"
@@ -33,9 +37,13 @@ type DatabasePatch struct {
 	db    *maxminddb.Reader
 }
 
-func NewDatabasePatchesFromTarGz(source *source.TSUpdatableFile) ([]Database, error) {
-	ctx := context.Background()
-	r, err := source.Reader(ctx)
+func NewDatabasePatchesFromTarGz(file *source.TSUpdatableFile) ([]Database, error) {
+	db := &CustomDatabase{source: file, decoder: JSONPatchDecoder[entity.City]{}}
+	return db.loadPatchArchive(context.Background())
+}
+
+func (db *CustomDatabase) loadPatchArchive(ctx context.Context) ([]Database, error) {
+	r, err := db.source.Reader(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -45,72 +53,60 @@ func NewDatabasePatchesFromTarGz(source *source.TSUpdatableFile) ([]Database, er
 	if err != nil {
 		return nil, err
 	}
-
-	var customDBs []Database
-	for fileName, content := range contents {
-		if filepath.Ext(fileName) != ".json" {
-			return nil, utils.ErrUnknownFormat
-		}
-
-		jsonReader, err := NewJSONRecordReader(bytes.NewReader(content))
-		if err != nil {
-			return nil, err
-		}
-
-		db, err := NewDatabasePatch(jsonReader)
-		if err != nil {
-			return nil, err
-		}
-
-		ver, err := source.Version(ctx)
-		if err != nil {
-			return nil, err
-		}
-
-		customDBs = append(customDBs, db.WithMetadata(maxminddb.Metadata{
-			Description:              map[string]string{"en": fmt.Sprintf("path = %s", fileName)},
-			DatabaseType:             db.db.Metadata.DatabaseType,
-			Languages:                db.db.Metadata.Languages,
-			BinaryFormatMajorVersion: db.db.Metadata.BinaryFormatMajorVersion,
-			BinaryFormatMinorVersion: db.db.Metadata.BinaryFormatMinorVersion,
-			BuildEpoch:               uint(ver.Time().Unix()),
-			IPVersion:                db.db.Metadata.IPVersion,
-			NodeCount:                db.db.Metadata.NodeCount,
-			RecordSize:               db.db.Metadata.RecordSize,
-		}))
+	version, err := db.source.Version(ctx)
+	if err != nil {
+		return nil, err
 	}
 
-	return customDBs, nil
+	patches := make([]Database, 0, len(contents))
+	// Later names take precedence, regardless of the archive's packing order.
+	for _, name := range slices.Sorted(maps.Keys(contents)) {
+		if !strings.EqualFold(filepath.Ext(name), ".json") {
+			return nil, fmt.Errorf("archive entry %q: %w", name, utils.ErrUnknownFormat)
+		}
+		patch, err := db.buildJSONPatch(bytes.NewReader(contents[name]))
+		if err != nil {
+			return nil, fmt.Errorf("archive entry %q: %w", name, err)
+		}
+		meta := patch.db.Metadata
+		meta.Description = map[string]string{"en": fmt.Sprintf("path = %s", name)}
+		meta.BuildEpoch = uint(version.Time().Unix())
+		patches = append(patches, patch.WithMetadata(meta))
+	}
+	return patches, nil
 }
 
-func NewDatabasePatchFromJSON(source *source.TSUpdatableFile) (*DatabasePatch, error) {
-	ctx := context.Background()
-	r, err := source.Reader(ctx)
+func NewDatabasePatchFromJSON(file *source.TSUpdatableFile) (*DatabasePatch, error) {
+	db := &CustomDatabase{source: file, decoder: JSONPatchDecoder[entity.City]{}}
+	return db.loadJSONPatch(context.Background())
+}
+
+func (db *CustomDatabase) loadJSONPatch(ctx context.Context) (*DatabasePatch, error) {
+	r, err := db.source.Reader(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
 
-	content, err := io.ReadAll(r)
+	patch, err := db.buildJSONPatch(r)
 	if err != nil {
 		return nil, err
 	}
-
-	jsonReader, err := NewJSONRecordReader(bytes.NewReader(content))
-	if err != nil {
-		return nil, err
-	}
-	patch, err := NewDatabasePatch(jsonReader)
-	if err != nil {
-		return nil, err
-	}
-	ver, err := source.Version(ctx)
+	ver, err := db.source.Version(ctx)
 	if err != nil {
 		return nil, err
 	}
 	meta := patch.db.Metadata
 	meta.BuildEpoch = uint(ver.Time().Unix())
 	return patch.WithMetadata(meta), nil
+}
+
+func (db *CustomDatabase) buildJSONPatch(r io.Reader) (*DatabasePatch, error) {
+	var records JSONRecordReader
+	if err := records.load(r, db.decoder); err != nil {
+		return nil, err
+	}
+	return NewDatabasePatch(&records)
 }
 
 func NewDatabasePatch(reader MMDBRecordReader) (*DatabasePatch, error) {
@@ -121,31 +117,29 @@ func NewDatabasePatch(reader MMDBRecordReader) (*DatabasePatch, error) {
 
 	for {
 		rec, err := reader.ReadMMDBRecord()
-		if err != nil {
+		if errors.Is(err, io.EOF) {
 			break
+		}
+		if err != nil {
+			return nil, err
 		}
 		if err := tree.InsertFunc(prefixToNetIPNet(rec.Network), inserter.TopLevelMergeWith(rec.Data)); err != nil {
 			return nil, err
 		}
 	}
 
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
-	}
-
 	var buf bytes.Buffer
 	if _, err := tree.WriteTo(&buf); err != nil {
 		return nil, err
 	}
-	dbRaw := buf.Bytes()
-
-	db, err := maxminddb.OpenBytes(buf.Bytes())
+	data := buf.Bytes()
+	db, err := maxminddb.OpenBytes(data)
 	if err != nil {
 		return nil, err
 	}
 	return &DatabasePatch{
 		tree:  tree,
-		dbRaw: dbRaw,
+		dbRaw: data,
 		db:    db,
 	}, nil
 }

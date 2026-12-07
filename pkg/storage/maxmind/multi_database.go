@@ -32,34 +32,37 @@ type mergedMMDB struct {
 
 type MultiMaxMindDB struct {
 	dbs        []Database
-	mu         sync.Mutex
+	dbsMu      sync.RWMutex
+	mergeMu    sync.Mutex
 	merged     *mergedMMDB
 	mergeCount atomic.Uint32
 }
 
 func NewMultiMaxMindDB(dbs ...Database) *MultiMaxMindDB {
-	res := &MultiMaxMindDB{dbs: dbs}
+	res := &MultiMaxMindDB{dbs: slices.Clone(dbs)}
 	return res
 }
 
 func (db *MultiMaxMindDB) Add(dbs ...Database) *MultiMaxMindDB {
-	db.mu.Lock()
+	db.mergeMu.Lock()
+	defer db.mergeMu.Unlock()
+	db.dbsMu.Lock()
 	db.dbs = append(db.dbs, dbs...)
+	db.dbsMu.Unlock()
 	db.merged = nil
-	db.mu.Unlock()
 	return db
 }
 
-func (db *MultiMaxMindDB) invalidateMerged() {
-	db.mu.Lock()
-	db.merged = nil
-	db.mu.Unlock()
+func (db *MultiMaxMindDB) databases() []Database {
+	db.dbsMu.RLock()
+	defer db.dbsMu.RUnlock()
+	return db.dbs
 }
 
 func (db *MultiMaxMindDB) Lookup(ctx context.Context, ip netip.Addr, result any) error {
 	ip = ip.Unmap()
 	var multiErr error
-	for _, v := range slices.Backward(db.dbs) {
+	for _, v := range slices.Backward(db.databases()) {
 		err := v.Lookup(ctx, ip, result)
 		if err == nil {
 			return nil
@@ -74,8 +77,7 @@ func (db *MultiMaxMindDB) Lookup(ctx context.Context, ip netip.Addr, result any)
 	return utils.ErrNotFound
 }
 
-func (db *MultiMaxMindDB) dbReader(ctx context.Context, index int) (*maxminddb.Reader, error) {
-	database := db.dbs[index]
+func (*MultiMaxMindDB) openDatabaseReader(ctx context.Context, database Database) (*maxminddb.Reader, error) {
 	reader, err := database.RawData(ctx)
 	if err != nil {
 		return nil, err
@@ -85,16 +87,16 @@ func (db *MultiMaxMindDB) dbReader(ctx context.Context, index int) (*maxminddb.R
 		return maxminddb.OpenBytes(buf.Bytes())
 	}
 
-	bytes, err := io.ReadAll(reader)
+	data, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, err
 	}
-	return maxminddb.OpenBytes(bytes)
+	return maxminddb.OpenBytes(data)
 }
 
 func (db *MultiMaxMindDB) totalNodes(ctx context.Context) int {
 	totalNodes := 0
-	for _, db := range db.dbs {
+	for _, db := range db.databases() {
 		if meta, _ := db.MetaData(ctx); meta != nil {
 			totalNodes += int(meta.NodeCount)
 		}
@@ -104,7 +106,7 @@ func (db *MultiMaxMindDB) totalNodes(ctx context.Context) int {
 
 func (db *MultiMaxMindDB) nonEmptyDatabases(ctx context.Context) []Database {
 	var res []Database
-	for _, database := range db.dbs {
+	for _, database := range db.databases() {
 		if !db.isEmptyDatabase(ctx, database) {
 			res = append(res, database)
 		}
@@ -132,35 +134,21 @@ func (db *MultiMaxMindDB) mergedCacheKey(ctx context.Context, dbs []Database) (s
 	return b.String(), true
 }
 
-func (db *MultiMaxMindDB) cachedMerged(key string) []byte {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	if db.merged == nil || db.merged.key != key {
-		return nil
-	}
-	return db.merged.data
-}
-
-func (db *MultiMaxMindDB) storeMerged(key string, data []byte) {
-	db.mu.Lock()
-	db.merged = &mergedMMDB{key: key, data: data}
-	db.mu.Unlock()
-}
-
 func (db *MultiMaxMindDB) RawData(ctx context.Context) (io.Reader, error) {
-	nonEmtpyDbs := db.nonEmptyDatabases(ctx)
-	if len(nonEmtpyDbs) == 0 {
+	db.mergeMu.Lock()
+	defer db.mergeMu.Unlock()
+
+	databases := db.nonEmptyDatabases(ctx)
+	switch len(databases) {
+	case 0:
 		return nil, ErrNoDatabases
-	}
-	if len(nonEmtpyDbs) == 1 {
-		return nonEmtpyDbs[0].RawData(ctx)
+	case 1:
+		return databases[0].RawData(ctx)
 	}
 
-	key, ok := db.mergedCacheKey(ctx, nonEmtpyDbs)
-	if ok {
-		if cached := db.cachedMerged(key); cached != nil {
-			return bytes.NewBuffer(cached), nil
-		}
+	key, ok := db.mergedCacheKey(ctx, databases)
+	if ok && db.merged != nil && db.merged.key == key {
+		return bytes.NewBuffer(db.merged.data), nil
 	}
 
 	data, err := db.merge(ctx)
@@ -168,7 +156,7 @@ func (db *MultiMaxMindDB) RawData(ctx context.Context) (io.Reader, error) {
 		return nil, err
 	}
 	if ok {
-		db.storeMerged(key, data)
+		db.merged = &mergedMMDB{key: key, data: data}
 	}
 	return bytes.NewBuffer(data), nil
 }
@@ -230,8 +218,8 @@ func (db *MultiMaxMindDB) merge(ctx context.Context) ([]byte, error) {
 	var eg errgroup.Group
 	eg.Go(func() error {
 		defer close(records)
-		for i := range db.dbs {
-			dbReader, err := db.dbReader(ctx, i)
+		for _, database := range db.databases() {
+			dbReader, err := db.openDatabaseReader(ctx, database)
 			if err != nil {
 				return err
 			}
@@ -282,11 +270,7 @@ func (db *MultiMaxMindDB) merge(ctx context.Context) ([]byte, error) {
 }
 
 func (db *MultiMaxMindDB) Reader(ctx context.Context) (*maxminddb.Reader, error) {
-	reader, err := db.RawData(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return maxminddb.OpenBytes(reader.(*bytes.Buffer).Bytes())
+	return db.openDatabaseReader(ctx, db)
 }
 
 func (db *MultiMaxMindDB) Networks(ctx context.Context, options ...maxminddb.NetworksOption) (iter.Seq[maxminddb.Result], error) {
@@ -298,14 +282,15 @@ func (db *MultiMaxMindDB) Networks(ctx context.Context, options ...maxminddb.Net
 }
 
 func (db *MultiMaxMindDB) MetaData(ctx context.Context) (*maxminddb.Metadata, error) {
-	if len(db.dbs) == 0 {
+	databases := db.databases()
+	if len(databases) == 0 {
 		return nil, ErrNoDatabases
 	}
-	if len(db.dbs) == 1 {
-		return db.dbs[0].MetaData(ctx)
+	if len(databases) == 1 {
+		return databases[0].MetaData(ctx)
 	}
 
-	mainMeta, err := db.dbs[0].MetaData(ctx)
+	mainMeta, err := databases[0].MetaData(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -316,7 +301,7 @@ func (db *MultiMaxMindDB) MetaData(ctx context.Context) (*maxminddb.Metadata, er
 	res.Description["en"] += " patched by GEOS service."
 
 	var patchEpochs []uint
-	for _, child := range db.dbs[1:] {
+	for _, child := range databases[1:] {
 		meta, err := child.MetaData(ctx)
 		if err != nil {
 			log.FromContext(ctx).WarnWithFields(log.Fields{"err": err}, "failed to get db metadata")

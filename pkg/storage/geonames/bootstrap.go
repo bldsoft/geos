@@ -36,14 +36,14 @@ func (s *GeoNameStorage) seedBundledDumps(ctx context.Context, dir string) error
 	}
 	var seedErr error
 	for _, file := range missing {
-		if err := copyBundledDump(ctx, dir, file.LocalPath); err != nil {
+		if err := s.copyBundledDump(ctx, dir, file.LocalPath); err != nil {
 			seedErr = errors.Join(seedErr, fmt.Errorf("seed GeoNames dump %q: %w", file.LocalPath, err))
 		}
 	}
 	return seedErr
 }
 
-func copyBundledDump(ctx context.Context, dir, destination string) error {
+func (s *GeoNameStorage) copyBundledDump(ctx context.Context, dir, destination string) error {
 	path := filepath.Join(dir, filepath.Base(destination))
 	bundled, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -58,7 +58,7 @@ func copyBundledDump(ctx context.Context, dir, destination string) error {
 	if err != nil {
 		return err
 	}
-	return installMissingDump(ctx, destination, bundled, info.ModTime())
+	return s.installMissingDump(ctx, destination, bundled, info.ModTime())
 }
 
 func (s *GeoNameStorage) downloadMissingDumps(ctx context.Context) error {
@@ -70,7 +70,7 @@ func (s *GeoNameStorage) downloadMissingDumps(ctx context.Context) error {
 	var group errgroup.Group
 	for _, file := range missing {
 		group.Go(func() error {
-			if err := downloadMissingDump(ctx, file); err != nil {
+			if err := s.downloadMissingDump(ctx, file); err != nil {
 				return fmt.Errorf("download missing GeoNames dump %q: %w", file.LocalPath, err)
 			}
 			return nil
@@ -79,7 +79,7 @@ func (s *GeoNameStorage) downloadMissingDumps(ctx context.Context) error {
 	return group.Wait()
 }
 
-func downloadMissingDump(ctx context.Context, file *source.TSUpdatableFile) error {
+func (s *GeoNameStorage) downloadMissingDump(ctx context.Context, file *source.TSUpdatableFile) error {
 	if file.RemoteURL == "" {
 		return source.ErrRemoteURLNotSet
 	}
@@ -89,10 +89,10 @@ func downloadMissingDump(ctx context.Context, file *source.TSUpdatableFile) erro
 	}
 	defer reader.Close()
 
-	return installMissingDump(ctx, file.LocalPath, reader, time.Time{})
+	return s.installMissingDump(ctx, file.LocalPath, reader, time.Time{})
 }
 
-func installMissingDump(ctx context.Context, path string, input io.Reader, modified time.Time) error {
+func (*GeoNameStorage) installMissingDump(ctx context.Context, path string, input io.Reader, modified time.Time) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err

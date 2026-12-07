@@ -99,7 +99,7 @@ func patchedNetworkSpans(ctx context.Context, db Database) (iter.Seq2[networkSpa
 	if !ok || patched.custom == nil {
 		return nil, nil
 	}
-	patches := patched.custom.db().dbs
+	patches := patched.custom.db().databases()
 	if len(patches) == 0 {
 		return nil, nil
 	}

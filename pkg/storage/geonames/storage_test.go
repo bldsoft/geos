@@ -106,7 +106,8 @@ func TestInstallMissingDumpKeepsExistingFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cities500.zip")
 	require.NoError(t, os.WriteFile(path, []byte("already downloaded"), 0o644))
 
-	require.NoError(t, installMissingDump(t.Context(), path, strings.NewReader("bootstrap download"), time.Time{}))
+	var storage GeoNameStorage
+	require.NoError(t, storage.installMissingDump(t.Context(), path, strings.NewReader("bootstrap download"), time.Time{}))
 
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
