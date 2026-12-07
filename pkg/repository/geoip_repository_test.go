@@ -49,6 +49,11 @@ func TestOpenPatchedDBMissingPatchKeepsOptionalDBEnabled(t *testing.T) {
 	}, string(MaxmindDBTypeISP), dir, false)
 
 	require.NotNil(t, db)
+	require.Eventually(t, func() bool {
+		_, err := db.CSV(t.Context(), true)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+
 	var isp entity.ISP
 	require.NoError(t, db.Lookup(context.Background(), netip.MustParseAddr("203.0.113.7"), &isp))
 	require.Equal(t, "test isp", isp.ISP)

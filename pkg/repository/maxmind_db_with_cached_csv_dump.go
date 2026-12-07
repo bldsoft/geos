@@ -4,27 +4,52 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/bldsoft/geos/pkg/entity"
 	"github.com/bldsoft/geos/pkg/storage/maxmind"
+	"github.com/bldsoft/geos/pkg/storage/maxmind/mmdb"
 	"github.com/bldsoft/geos/pkg/storage/source"
 	"github.com/bldsoft/geos/pkg/utils"
 	"github.com/bldsoft/gost/log"
 )
 
+type csvDumpMetadata struct {
+	entity.PatchedMMDBVersion
+	Metadata      *entity.MetaData `json:"metadata"`
+	PayloadSHA256 string           `json:"payloadSHA256"`
+}
+
+type cachedCSVDump struct {
+	data []byte
+	meta csvDumpMetadata
+}
+
+func (dump *cachedCSVDump) reader(gzipCompress bool) (io.Reader, error) {
+	reader := bytes.NewReader(dump.data)
+	if gzipCompress {
+		return reader, nil
+	}
+	return gzip.NewReader(reader)
+}
+
 type maxmindDBWithCachedCSVDump struct {
 	*maxmind.PatchedDatabase
-	csvDumper                maxmind.CSVDumper
-	archivedCSVWithNamesDump atomic.Pointer[[]byte]
-	csvDumpPath              string
-	fileRepository           source.FileRepository
+	csvDumper      maxmind.CSVDumper
+	csvDump        atomic.Pointer[cachedCSVDump]
+	updateMu       sync.Mutex
+	csvDumpPath    string
+	fileRepository source.FileRepository
 }
 
 func withCachedCSVDump[T maxmind.CSVEntity](
@@ -43,130 +68,142 @@ func withCachedCSVDump[T maxmind.CSVEntity](
 }
 
 func (db *maxmindDBWithCachedCSVDump) initCSVDump(ctx context.Context) {
-	r, err := db.fileRepository.Reader(ctx, db.csvDumpPath)
+	dump, err := db.loadCSVDump(ctx)
 	if err == nil {
-		defer r.Close()
-		data, err := io.ReadAll(r)
-		if err != nil {
-			log.FromContext(ctx).InfoWithFields(log.Fields{"err": err}, "Failed to read GeoIP dump")
-			return
-		}
-		db.archivedCSVWithNamesDump.Store(&data)
-		if err := db.ensureDumpVersion(ctx); err != nil {
-			log.FromContext(ctx).InfoWithFields(log.Fields{"err": err}, "Failed to create GeoIP dump metadata")
-		}
+		db.csvDump.Store(dump)
 		return
 	}
 
 	log.FromContext(ctx).InfoWithFields(log.Fields{"err": err}, "Failed to open GeoIP dump")
 	go func() {
-		if err := db.updateDump(ctx, true); err != nil {
-			log.FromContext(ctx).InfoWithFields(log.Fields{"err": err}, "Failed to update GeoIP dump")
+		db.updateMu.Lock()
+		defer db.updateMu.Unlock()
+
+		if db.csvDump.Load() == nil {
+			if err := db.updateDump(ctx, true); err != nil {
+				log.FromContext(ctx).InfoWithFields(log.Fields{"err": err}, "Failed to update GeoIP dump")
+			}
 		}
 	}()
 }
 
-func (db *maxmindDBWithCachedCSVDump) CSV(ctx context.Context, gzipCompress bool) (io.Reader, error) {
-	if data := db.archivedCSVWithNamesDump.Load(); data != nil {
-		res := bytes.NewReader(*data)
-		if gzipCompress {
-			return res, nil
-		}
-		return gzip.NewReader(res)
+func (db *maxmindDBWithCachedCSVDump) loadCSVDump(ctx context.Context) (*cachedCSVDump, error) {
+	r, err := db.fileRepository.Reader(ctx, db.csvDumpPath)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+
+	rMeta, err := db.fileRepository.Reader(ctx, db.dumpMetaDataPath())
+	if err != nil {
+		return nil, err
+	}
+	defer rMeta.Close()
+	var meta csvDumpMetadata
+	if err := json.NewDecoder(rMeta).Decode(&meta); err != nil {
+		return nil, err
+	}
+	if meta.Metadata == nil || meta.PayloadSHA256 != fmt.Sprintf("%x", sha256.Sum256(data)) {
+		return nil, errors.New("GeoIP dump metadata does not match the cached data")
+	}
+	return &cachedCSVDump{data: data, meta: meta}, nil
+}
+
+func (db *maxmindDBWithCachedCSVDump) CSV(_ context.Context, gzipCompress bool) (io.Reader, error) {
+	if dump := db.csvDump.Load(); dump != nil {
+		return dump.reader(gzipCompress)
 	}
 	return nil, ErrGeoIPCSVNotReady
 }
 
-func (db *maxmindDBWithCachedCSVDump) WriteCSVTo(ctx context.Context, w io.Writer) error {
-	if data := db.archivedCSVWithNamesDump.Load(); data != nil {
-		_, err := w.Write(*data)
+func (db *maxmindDBWithCachedCSVDump) WriteCSVTo(_ context.Context, w io.Writer) error {
+	if dump := db.csvDump.Load(); dump != nil {
+		_, err := w.Write(dump.data)
 		return err
 	}
 	return ErrGeoIPCSVNotReady
 }
 
-func (db *maxmindDBWithCachedCSVDump) Update(ctx context.Context, force bool) error {
-	if _, err := db.PatchedDatabase.CheckUpdates(ctx); err != nil {
-		if metaErr := db.ensureDumpVersion(ctx); metaErr != nil {
-			return errors.Join(err, metaErr)
+func (db *maxmindDBWithCachedCSVDump) csvExport(gzipCompress bool) (*entity.Database, error) {
+	dump := db.csvDump.Load()
+	if dump == nil {
+		return nil, ErrGeoIPCSVNotReady
+	}
+	data, err := dump.reader(gzipCompress)
+	if err != nil {
+		return nil, err
+	}
+	meta := *dump.meta.Metadata
+	meta.Description = maps.Clone(meta.Description)
+	meta.Languages = slices.Clone(meta.Languages)
+	return &entity.Database{Data: data, MetaData: meta, Ext: ".csv"}, nil
+}
+
+func (db *maxmindDBWithCachedCSVDump) mmdbExport(ctx context.Context) (*entity.Database, error) {
+	data, err := db.RawData(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var payload []byte
+	if buf, ok := data.(*bytes.Buffer); ok {
+		payload = buf.Bytes()
+	} else {
+		payload, err = io.ReadAll(data)
+		if err != nil {
+			return nil, err
 		}
+		data = bytes.NewReader(payload)
+	}
+	meta, err := mmdb.DecodeMetadata(payload)
+	if err != nil {
+		return nil, err
+	}
+	return &entity.Database{Data: data, MetaData: *meta, Ext: ".mmdb"}, nil
+}
+
+func (db *maxmindDBWithCachedCSVDump) Update(ctx context.Context, force bool) error {
+	db.updateMu.Lock()
+	defer db.updateMu.Unlock()
+
+	if _, err := db.PatchedDatabase.CheckUpdates(ctx); err != nil {
 		return err
 	}
-
 	if err := db.PatchedDatabase.Update(ctx, force); err != nil {
 		return err
 	}
-
-	return db.updateDumpIfNeeded(ctx, force)
-}
-
-func (db *maxmindDBWithCachedCSVDump) updateDumpIfNeeded(ctx context.Context, force bool) error {
 	if filepath.Dir(db.csvDumpPath) == "." {
 		return nil
 	}
 
-	if needUpdate, err := db.needUpdateDump(ctx); err != nil || !needUpdate {
+	exists, err := db.fileRepository.Exists(ctx, db.csvDumpPath)
+	if err != nil {
 		return err
 	}
-
-	err := db.updateDump(ctx, force)
-	if err != nil {
+	if dump := db.csvDump.Load(); exists && dump != nil && db.CurrentVersion().Compare(dump.meta.PatchedMMDBVersion) <= 0 {
+		return nil
+	}
+	if err := db.updateDump(ctx, force); err != nil {
 		return fmt.Errorf("failed to load GeoIP dump: %w", err)
 	}
 	return nil
 }
 
-func (db *maxmindDBWithCachedCSVDump) needUpdateDump(ctx context.Context) (bool, error) {
-	exists, err := db.fileRepository.Exists(ctx, db.csvDumpPath)
-	if err != nil {
-		return false, err
-	}
-	if !exists {
-		return true, nil
-	}
-
-	dumpVersion, err := db.dumpVersion(ctx)
-	if err != nil {
-		log.FromContext(ctx).DebugWithFields(log.Fields{"err": err}, "Failed to get dump metadata")
-		return true, nil
-	}
-
-	dbVersion, err := db.dbVersion(ctx)
-	if err != nil {
-		log.FromContext(ctx).ErrorWithFields(log.Fields{"err": err}, "Failed to get db metadata")
-		return false, err
-	}
-
-	return dbVersion.Compare(dumpVersion) > 0, nil
-}
-
-func (db *maxmindDBWithCachedCSVDump) ensureDumpVersion(ctx context.Context) error {
-	exists, err := db.fileRepository.Exists(ctx, db.csvDumpPath)
-	if err != nil || !exists {
-		return err
-	}
-
-	exists, err = db.fileRepository.Exists(ctx, db.dumpMetaDataPath())
-	if err != nil || exists {
-		return err
-	}
-
-	version, err := db.dbVersion(ctx)
-	if err != nil {
-		return err
-	}
-	return db.writeDumpVersion(ctx, version)
-}
-
 func (db *maxmindDBWithCachedCSVDump) updateDump(ctx context.Context, force bool) error {
 	log.FromContext(ctx).InfoWithFields(log.Fields{"csv": db.csvDumpPath}, "Updating CSV")
 
-	temp := db.tempDumpPath()
+	meta, err := db.MetaData(ctx)
+	if err != nil {
+		return err
+	}
+	version := db.CurrentVersion()
+	temp := db.csvDumpPath + ".tmp"
 	if force {
 		_ = db.fileRepository.Remove(ctx, temp)
 	}
-
-	var buf bytes.Buffer
 	tmpFile, err := db.fileRepository.CreateIfNotExists(ctx, temp)
 	if err != nil {
 		if errors.Is(err, source.ErrFileExists) {
@@ -174,99 +211,63 @@ func (db *maxmindDBWithCachedCSVDump) updateDump(ctx context.Context, force bool
 		}
 		return fmt.Errorf("failed to create temporary file: %w", err)
 	}
-	defer db.fileRepository.Remove(ctx, temp)
-	defer tmpFile.Close()
-
-	w := io.MultiWriter(&buf, tmpFile)
-
-	err = func() error {
-		gw := gzip.NewWriter(w)
-		defer gw.Close()
-		return db.csvDumper.WriteCSVTo(ctx, gw)
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = db.fileRepository.Remove(context.WithoutCancel(ctx), temp)
+		}
 	}()
-	if err != nil {
-		return err
-	}
 
-	err = db.fileRepository.Rename(ctx, temp, db.csvDumpPath)
-	if err != nil {
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(io.MultiWriter(&buf, tmpFile))
+	if err := errors.Join(db.csvDumper.WriteCSVTo(ctx, gw), gw.Close(), tmpFile.Close()); err != nil {
 		return err
 	}
 
 	data := buf.Bytes()
-	db.archivedCSVWithNamesDump.Store(&data)
+	dump := &cachedCSVDump{
+		data: data,
+		meta: csvDumpMetadata{
+			PatchedMMDBVersion: version,
+			Metadata:           meta,
+			PayloadSHA256:      fmt.Sprintf("%x", sha256.Sum256(data)),
+		},
+	}
 
-	version, err := db.dbVersion(ctx)
-	if err != nil {
+	if err := db.fileRepository.Rename(ctx, temp, db.csvDumpPath); err != nil {
 		return err
 	}
-	if err := db.writeDumpVersion(ctx, version); err != nil {
+	renamed = true
+	if err := db.writeDumpMetadata(ctx, dump.meta); err != nil {
 		return err
 	}
+	db.csvDump.Store(dump)
 
 	log.FromContext(ctx).InfoWithFields(log.Fields{
 		"path":    db.csvDumpPath,
 		"size MB": len(data) / 1024 / 1024,
 	}, "Dump loaded to memory")
-
 	return nil
 }
 
-func (db *maxmindDBWithCachedCSVDump) tempDumpPath() string {
-	return db.csvDumpPath + ".tmp"
-}
-
-func (db *maxmindDBWithCachedCSVDump) writeDumpVersion(ctx context.Context, version entity.PatchedMMDBVersion) error {
-	data, err := json.Marshal(version)
+func (db *maxmindDBWithCachedCSVDump) writeDumpMetadata(ctx context.Context, metadata csvDumpMetadata) error {
+	data, err := json.Marshal(metadata)
 	if err != nil {
 		return err
 	}
 	return db.fileRepository.Write(ctx, db.dumpMetaDataPath(), bytes.NewReader(data))
 }
 
-func (db *maxmindDBWithCachedCSVDump) dumpVersion(ctx context.Context) (entity.PatchedMMDBVersion, error) {
-	dumpMetaDataPath := db.dumpMetaDataPath()
-
-	r, err := db.fileRepository.Reader(ctx, dumpMetaDataPath)
-	if err != nil {
-		return entity.PatchedMMDBVersion{}, err
+func (db *maxmindDBWithCachedCSVDump) currentVersion() entity.PatchedMMDBVersion {
+	if dump := db.csvDump.Load(); dump != nil {
+		return dump.meta.PatchedMMDBVersion
 	}
-	defer r.Close()
-
-	var meta entity.PatchedMMDBVersion
-	if err := json.NewDecoder(r).Decode(&meta); err != nil {
-		return entity.PatchedMMDBVersion{}, err
+	db.updateMu.Lock()
+	defer db.updateMu.Unlock()
+	if dump := db.csvDump.Load(); dump != nil {
+		return dump.meta.PatchedMMDBVersion
 	}
-
-	// TODO:backward compatibility, remove in the future
-	if meta.DB.Version == nil {
-		version, err := db.dbVersion(ctx)
-		if err != nil {
-			return entity.PatchedMMDBVersion{}, err
-		}
-		err = db.writeDumpVersion(ctx, version)
-		if err != nil {
-			return entity.PatchedMMDBVersion{}, err
-		}
-		return version, nil
-	}
-	// ==============================
-
-	return meta, nil
-}
-
-func (db *maxmindDBWithCachedCSVDump) dbVersion(_ context.Context) (entity.PatchedMMDBVersion, error) {
-	return db.CurrentVersion(), nil
-}
-
-func (db *maxmindDBWithCachedCSVDump) currentVersion(ctx context.Context) (entity.PatchedMMDBVersion, error) {
-	if db.archivedCSVWithNamesDump.Load() == nil {
-		return db.dbVersion(ctx)
-	}
-	if err := db.ensureDumpVersion(ctx); err != nil {
-		return entity.PatchedMMDBVersion{}, err
-	}
-	return db.dumpVersion(ctx)
+	return db.CurrentVersion()
 }
 
 func (db *maxmindDBWithCachedCSVDump) dumpMetaDataPath() string {
@@ -279,13 +280,8 @@ func (db *maxmindDBWithCachedCSVDump) CheckUpdates(ctx context.Context) (entity.
 	if err != nil {
 		return entity.Update[entity.PatchedMMDBVersion]{}, err
 	}
-
-	if db.archivedCSVWithNamesDump.Load() != nil {
-		dumpVersion, err := db.dumpVersion(ctx)
-		if err != nil {
-			return entity.Update[entity.PatchedMMDBVersion]{}, err
-		}
-		updates.CurrentVersion = dumpVersion
+	if dump := db.csvDump.Load(); dump != nil {
+		updates.CurrentVersion = dump.meta.PatchedMMDBVersion
 	}
 	return updates, nil
 }

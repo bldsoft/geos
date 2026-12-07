@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/netip"
 	"path/filepath"
 	"time"
@@ -211,39 +210,18 @@ func (r *GeoIPRepository) Database(ctx context.Context, dbType MaxmindDBType, fo
 	if err != nil {
 		return nil, err
 	}
-	meta, err := db.MetaData(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var data io.Reader
-	ext := string(format)
 	switch format {
-	case DumpFormatCSV:
-		fallthrough
-	case DumpFormatGzippedCSV:
-		if csvDumper, ok := db.(maxmind.CSVDumper); ok {
-			data, err = csvDumper.CSV(ctx, format == DumpFormatGzippedCSV)
-			ext = string(DumpFormatCSV)
-		} else {
-			return nil, fmt.Errorf("%s: %w", dbType, ErrCSVNotSupported)
-		}
+	case DumpFormatCSV, DumpFormatGzippedCSV:
+		return db.csvExport(format == DumpFormatGzippedCSV)
 	case DumpFormatMMDB:
-		data, err = db.RawData(ctx)
+		return db.mmdbExport(ctx)
 	default:
 		return nil, utils.ErrUnknownFormat
 	}
-	if err != nil {
-		return nil, err
-	}
-	return &entity.Database{
-		Data:     data,
-		MetaData: *meta,
-		Ext:      "." + ext,
-	}, nil
 }
 
-func (r *GeoIPRepository) database(_ context.Context, dbType MaxmindDBType) (maxmind.Database, error) {
-	var db maxmind.Database
+func (r *GeoIPRepository) database(_ context.Context, dbType MaxmindDBType) (*maxmindDBWithCachedCSVDump, error) {
+	var db *maxmindDBWithCachedCSVDump
 	switch dbType {
 	case MaxmindDBTypeCity:
 		db = r.dbCity
@@ -315,7 +293,7 @@ func (r *GeoIPRepository) CurrentVersion(ctx context.Context, dbType MaxmindDBTy
 	if err != nil {
 		return entity.PatchedMMDBVersion{}, err
 	}
-	return db.(*maxmindDBWithCachedCSVDump).currentVersion(ctx)
+	return db.currentVersion(), nil
 }
 
 func (r *GeoIPRepository) checkCityUpdates(ctx context.Context) (entity.DBUpdate[entity.PatchedMMDBVersion], error) {
