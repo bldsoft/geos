@@ -32,7 +32,6 @@ type MMDBRecordReader interface {
 }
 
 type DatabasePatch struct {
-	tree  *mmdbwriter.Tree
 	dbRaw []byte
 	db    *maxminddb.Reader
 }
@@ -138,7 +137,6 @@ func NewDatabasePatch(reader MMDBRecordReader) (*DatabasePatch, error) {
 		return nil, err
 	}
 	return &DatabasePatch{
-		tree:  tree,
 		dbRaw: data,
 		db:    db,
 	}, nil
@@ -169,7 +167,7 @@ func (db *DatabasePatch) Networks(ctx context.Context, options ...maxminddb.Netw
 }
 
 func (db *DatabasePatch) RawData(ctx context.Context) (io.Reader, error) {
-	return bytes.NewReader(db.dbRaw), nil
+	return bytes.NewBuffer(db.dbRaw), nil
 }
 
 func (db *DatabasePatch) MetaData(ctx context.Context) (*maxminddb.Metadata, error) {

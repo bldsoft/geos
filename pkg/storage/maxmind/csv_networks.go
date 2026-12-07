@@ -17,6 +17,7 @@ type csvNetwork struct {
 type networkSpan struct {
 	netipx.IPRange
 	maxminddb.Result
+	source int
 }
 
 func csvNetworks(ctx context.Context, db Database) (iter.Seq2[csvNetwork, error], error) {
@@ -106,20 +107,20 @@ func patchedNetworkSpans(ctx context.Context, db Database) (iter.Seq2[networkSpa
 
 	base := patched.db.reader.Load()
 	ipv4Only := base.Metadata.IPVersion == 4
-	spans := networkSpans(base.Networks(), ipv4Only)
-	for _, patch := range patches {
+	spans := networkSpans(base.Networks(), ipv4Only, 0)
+	for i, patch := range patches {
 		patchNetworks, err := patch.Networks(ctx)
 		if err != nil {
 			return nil, err
 		}
-		spans = overlayNetworkSpans(spans, networkSpans(patchNetworks, ipv4Only))
+		spans = overlayNetworkSpans(spans, networkSpans(patchNetworks, ipv4Only, i+1))
 	}
 	return spans, nil
 }
 
 var ipv4Tree = netip.MustParsePrefix("::/96")
 
-func networkSpans(networks iter.Seq[maxminddb.Result], ipv4Only bool) iter.Seq2[networkSpan, error] {
+func networkSpans(networks iter.Seq[maxminddb.Result], ipv4Only bool, source int) iter.Seq2[networkSpan, error] {
 	return func(yield func(networkSpan, error) bool) {
 		for result := range networks {
 			if err := result.Err(); err != nil {
@@ -142,7 +143,7 @@ func networkSpans(networks iter.Seq[maxminddb.Result], ipv4Only bool) iter.Seq2[
 				}
 			}
 
-			if !yield(networkSpan{IPRange: netipx.RangeOfPrefix(prefix), Result: result}, nil) {
+			if !yield(networkSpan{IPRange: netipx.RangeOfPrefix(prefix), Result: result, source: source}, nil) {
 				return
 			}
 		}
@@ -193,8 +194,9 @@ func overlayNetworkSpans(base, patch iter.Seq2[networkSpan, error]) iter.Seq2[ne
 
 			default:
 				if lower.From().Less(upper.From()) {
-					before := netipx.IPRangeFrom(lower.From(), upper.From().Prev())
-					if !yield(networkSpan{IPRange: before, Result: lower.Result}, nil) {
+					before := lower
+					before.IPRange = netipx.IPRangeFrom(lower.From(), upper.From().Prev())
+					if !yield(before, nil) {
 						return
 					}
 				}

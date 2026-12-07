@@ -142,7 +142,7 @@ func (d *Decoder) decodeCtrlData(offset uint) (dataType, uint, uint, error) {
 		if newOffset >= uint(len(d.Buffer)) {
 			return 0, 0, 0, fmt.Errorf("invalid range")
 		}
-		typeNum = dataType(d.Buffer[newOffset] + 7)
+		typeNum = dataType(d.Buffer[newOffset]) + 7
 		newOffset++
 	}
 
@@ -157,7 +157,7 @@ func (d *Decoder) sizeFromCtrlByte(
 	typeNum dataType,
 ) (uint, uint, error) {
 	size := uint(ctrlByte & 0x1f)
-	if typeNum == _Extended {
+	if typeNum == _Extended || typeNum == _Pointer {
 		return size, offset, nil
 	}
 
