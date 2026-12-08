@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/bldsoft/geos/pkg/utils"
 	"github.com/bldsoft/gost/log"
@@ -23,6 +24,7 @@ type UpdatableFile[V Comparable[V]] struct {
 	RemoteFileRepository ReadFileRepository
 
 	VersionFunc func(ctx context.Context, path string, rep ReadFileRepository) (V, error)
+	updateMu    sync.Mutex
 }
 
 func NewUpdatableFile[V Comparable[V]](
@@ -53,6 +55,19 @@ func (u *UpdatableFile[V]) Reader(ctx context.Context) (io.ReadCloser, error) {
 		return nil, fmt.Errorf("open %q: %w", u.LocalPath, err)
 	}
 
+	if !u.updateMu.TryLock() {
+		return nil, fmt.Errorf("failed to update file: %w", utils.ErrUpdateInProgress)
+	}
+	defer u.updateMu.Unlock()
+
+	reader, err = u.LocalFileRepository.Reader(ctx, u.LocalPath)
+	if err == nil {
+		return reader, nil
+	}
+	if !errors.Is(err, ErrFileNotExists) {
+		return nil, fmt.Errorf("failed to open local file: %w", err)
+	}
+
 	log.FromContext(ctx).Info("Local file missing, starting download")
 
 	if err := u.update(ctx, true); err != nil {
@@ -75,19 +90,43 @@ func (u *UpdatableFile[V]) RemoteVersion(ctx context.Context) (V, error) {
 }
 
 func (u *UpdatableFile[V]) Update(ctx context.Context, force bool) error {
+	if !u.updateMu.TryLock() {
+		return utils.ErrUpdateInProgress
+	}
+	defer u.updateMu.Unlock()
+
 	if need, err := u.needUpdate(ctx); !need || err != nil {
 		return err
 	}
 	return u.update(ctx, force)
 }
 
-func (u *UpdatableFile[V]) update(ctx context.Context, force bool) error {
-	if err := u.downloadTempFile(ctx, force); err != nil {
+func (u *UpdatableFile[V]) update(ctx context.Context, force bool) (err error) {
+	tmpPath := u.tmpFilePath()
+	if force {
+		_ = u.LocalFileRepository.Remove(ctx, tmpPath)
+	}
+
+	tmpFile, err := u.LocalFileRepository.CreateIfNotExists(ctx, tmpPath)
+	if err != nil {
+		if errors.Is(err, ErrFileExists) {
+			return utils.ErrUpdateInProgress
+		}
+		return fmt.Errorf("failed to create temporary file: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			removeErr := u.LocalFileRepository.Remove(context.WithoutCancel(ctx), tmpPath)
+			if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, fmt.Errorf("failed to remove temporary file: %w", removeErr))
+			}
+		}
+	}()
+
+	if err := u.downloadTempFile(ctx, tmpFile); err != nil {
 		return err
 	}
-	defer u.LocalFileRepository.Remove(ctx, u.tmpFilePath())
-
-	if err := u.LocalFileRepository.Rename(ctx, u.tmpFilePath(), u.LocalPath); err != nil {
+	if err := u.LocalFileRepository.Rename(ctx, tmpPath, u.LocalPath); err != nil {
 		return fmt.Errorf("failed to move temporary file: %w", err)
 	}
 
@@ -102,28 +141,24 @@ func (u *UpdatableFile[V]) updateInProgress(ctx context.Context) bool {
 	return exists
 }
 
-func (u *UpdatableFile[V]) downloadTempFile(ctx context.Context, force bool) error {
-	if force {
-		_ = u.LocalFileRepository.Remove(ctx, u.tmpFilePath())
-	}
-
-	tmpFile, err := u.LocalFileRepository.CreateIfNotExists(ctx, u.tmpFilePath())
-	if err != nil {
-		if errors.Is(err, ErrFileExists) {
-			return utils.ErrUpdateInProgress
+func (u *UpdatableFile[V]) downloadTempFile(ctx context.Context, tmpFile io.WriteCloser) (err error) {
+	defer func() {
+		if closeErr := tmpFile.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to close temporary file: %w", closeErr))
 		}
-		return fmt.Errorf("failed to create temporary file: %w", err)
-	}
-	defer tmpFile.Close()
+	}()
 
 	reader, err := u.RemoteFileRepository.Reader(ctx, u.RemoteURL)
 	if err != nil {
 		return err
 	}
-	defer reader.Close()
+	defer func() {
+		if closeErr := reader.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to close remote file: %w", closeErr))
+		}
+	}()
 
 	if _, err := io.Copy(tmpFile, reader); err != nil {
-		os.Remove(u.tmpFilePath())
 		return fmt.Errorf("failed to download file: %w", err)
 	}
 
