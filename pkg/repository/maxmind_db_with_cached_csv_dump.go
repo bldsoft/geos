@@ -262,11 +262,6 @@ func (db *maxmindDBWithCachedCSVDump) currentVersion() entity.PatchedMMDBVersion
 	if dump := db.csvDump.Load(); dump != nil {
 		return dump.meta.PatchedMMDBVersion
 	}
-	db.updateMu.Lock()
-	defer db.updateMu.Unlock()
-	if dump := db.csvDump.Load(); dump != nil {
-		return dump.meta.PatchedMMDBVersion
-	}
 	return db.CurrentVersion()
 }
 

@@ -148,6 +148,41 @@ func TestCSVExportRetainsSnapshotAfterFailedRefreshAndRestart(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestCurrentVersionDoesNotBlockWithoutDumpDuringUpdate(t *testing.T) {
+	repo, cached, _ := newExportTestRepository(t)
+
+	started := make(chan struct{}, 1)
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	cached.csvDumper = &exportCSVDumpGate{cached.csvDumper, started, resume}
+
+	update := make(chan error, 1)
+	go func() { update <- cached.Update(t.Context(), false) }()
+	awaitExportTest(t, started)
+
+	type result struct {
+		version entity.PatchedMMDBVersion
+		err     error
+	}
+	got := make(chan result, 1)
+	go func() {
+		v, err := repo.CurrentVersion(t.Context(), MaxmindDBTypeISP)
+		got <- result{v, err}
+	}()
+
+	res := awaitExportTest(t, got)
+	require.NoError(t, res.err)
+	require.Equal(t, cached.CurrentVersion(), res.version)
+
+	release()
+	require.NoError(t, awaitExportTest(t, update))
+
+	after, err := repo.CurrentVersion(t.Context(), MaxmindDBTypeISP)
+	require.NoError(t, err)
+	require.Equal(t, cached.csvDump.Load().meta.PatchedMMDBVersion, after)
+}
+
 func newExportTestRepository(t *testing.T) (*GeoIPRepository, *maxmindDBWithCachedCSVDump, *maxmind.PatchedDatabase) {
 	t.Helper()
 
