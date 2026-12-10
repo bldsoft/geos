@@ -43,8 +43,11 @@ const (
 	MaxmindDBTypeHosting MaxmindDBType = "hosting"
 )
 
-func openPatchedDB[T maxmind.CSVEntity](
-	conf DBConfig, customPrefix, csvDumpDir string, required bool,
+func openPatchedDB[T interface {
+	maxmind.CSVEntity
+	maxmind.PatchEntity
+}](
+	conf DBConfig, customPrefix, csvDumpDir string, required bool, initialLoadsDone <-chan struct{},
 ) *maxmindDBWithCachedCSVDump {
 	logger := log.Logger.WithFields(log.Fields{"db": customPrefix})
 	ctx := context.WithValue(context.Background(), log.LoggerCtxKey, logger)
@@ -70,7 +73,7 @@ func openPatchedDB[T maxmind.CSVEntity](
 		patchesSource, err := source.OpenPatchFile(conf.PatchesLocation, filepath.Dir(conf.LocalPath), customPrefix)
 		switch {
 		case err == nil:
-			customDB := maxmind.NewCustomDatabase(ctx, patchesSource)
+			customDB := maxmind.NewCustomDatabase(ctx, patchesSource, maxmind.JSONPatchDecoder[T]{})
 			patchedDB = patchedDB.SetCustom(customDB)
 		case required:
 			logger.Fatalf("Failed to open patch source: %s", err)
@@ -79,7 +82,7 @@ func openPatchedDB[T maxmind.CSVEntity](
 		}
 	}
 
-	return withCachedCSVDump[T](ctx, patchedDB, filepath.Join(csvDumpDir, customPrefix+".csv"))
+	return withCachedCSVDump[T](ctx, patchedDB, filepath.Join(csvDumpDir, customPrefix+".csv"), initialLoadsDone)
 }
 
 type DBConfig struct {
@@ -89,11 +92,12 @@ type DBConfig struct {
 }
 
 type GeoIPRepositoryConfig struct {
-	City             DBConfig
-	ISP              DBConfig
-	Hosting          DBConfig
-	CSVDirPath       string
-	AutoUpdatePeriod time.Duration
+	City                           DBConfig
+	ISP                            DBConfig
+	Hosting                        DBConfig
+	CSVDirPath                     string
+	AutoUpdatePeriod               time.Duration
+	InitialGeoNamesLoadAttemptDone <-chan struct{}
 }
 
 type GeoIPRepository struct {
@@ -108,11 +112,12 @@ type GeoIPRepository struct {
 }
 
 func NewGeoIPRepository(cfg GeoIPRepositoryConfig) *GeoIPRepository {
+	initialLoadsDone := make(chan struct{})
 	res := &GeoIPRepository{
 		cfg:       cfg,
-		dbCity:    openPatchedDB[entity.City](cfg.City, string(MaxmindDBTypeCity), cfg.CSVDirPath, true),
-		dbISP:     openPatchedDB[entity.ISP](cfg.ISP, string(MaxmindDBTypeISP), cfg.CSVDirPath, false),
-		dbHosting: openPatchedDB[entity.Hosting](cfg.Hosting, string(MaxmindDBTypeHosting), cfg.CSVDirPath, false),
+		dbCity:    openPatchedDB[entity.City](cfg.City, string(MaxmindDBTypeCity), cfg.CSVDirPath, true, initialLoadsDone),
+		dbISP:     openPatchedDB[entity.ISP](cfg.ISP, string(MaxmindDBTypeISP), cfg.CSVDirPath, false, initialLoadsDone),
+		dbHosting: openPatchedDB[entity.Hosting](cfg.Hosting, string(MaxmindDBTypeHosting), cfg.CSVDirPath, false, initialLoadsDone),
 	}
 	res.cityUpdater = NewBaseUpdateRepository(
 		"geoip_city.lock",
@@ -144,9 +149,22 @@ func NewGeoIPRepository(cfg GeoIPRepositoryConfig) *GeoIPRepository {
 			return res.dbHosting.Update(ctx, force)
 		},
 	)
+	res.cityUpdater.startAfter = initialLoadsDone
+	res.ispUpdater.startAfter = initialLoadsDone
+	res.hostingUpdater.startAfter = initialLoadsDone
+
 	if res.dbISP != nil {
-		res.asns = asn.NewASNStorage(context.Background(), res.dbISP)
+		res.asns = asn.NewASNStorage(context.Background(), res.dbISP.PatchedDatabase)
 	}
+	go func() {
+		if cfg.InitialGeoNamesLoadAttemptDone != nil {
+			<-cfg.InitialGeoNamesLoadAttemptDone
+		}
+		if res.asns != nil {
+			<-res.asns.InitialLoadAttemptDone()
+		}
+		close(initialLoadsDone)
+	}()
 	return res
 }
 

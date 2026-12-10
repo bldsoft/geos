@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -202,6 +204,95 @@ func TestMergedRawDataCachedUntilUpdate(t *testing.T) {
 	require.Equal(t, "US", exported.Country.IsoCode, "exported MMDB country after patch update")
 	require.Equal(t, before+2, db.mergeCount.Load(), "merged cache was rebuilt")
 	require.NotEqual(t, firstBytes, thirdBytes)
+}
+
+func TestRawDataNotBlockedDuringUpdate(t *testing.T) {
+	t.Parallel()
+
+	basePatch := mustDatabasePatch(t, `{
+		"8.8.8.0/24": {
+			"country": {"isoCode": "US", "names": {"en": "United States"}}
+		}
+	}`)
+	ctx := context.Background()
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "base.mmdb")
+	require.NoError(t, os.WriteFile(basePath, basePatch.dbRaw, 0o644))
+	base, err := Open(ctx, source.NewMMDBSource(basePath, ""))
+	require.NoError(t, err)
+
+	patchPath := filepath.Join(dir, "city_patch.json")
+	require.NoError(t, os.WriteFile(patchPath, []byte(`{
+		"38.65.120.0/22": {
+			"country": {"isoCode": "VE", "names": {"en": "Venezuela"}}
+		}
+	}`), 0o644))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	entered := make(chan struct{})
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+			<-r.Context().Done()
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	custom := NewCustomDatabase(ctx, source.NewTSUpdatableFile(patchPath, "http://"+ln.Addr().String()+"/patch.json"))
+	db := NewPatchedDatabase(base).SetCustom(custom)
+
+	updateCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	updateErr := make(chan error, 1)
+	go func() {
+		updateErr <- db.Update(updateCtx, false)
+	}()
+
+	select {
+	case <-entered:
+	case err := <-updateErr:
+		t.Fatalf("update returned before blocking: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("update did not reach the remote")
+	}
+
+	rawErr := make(chan error, 1)
+	go func() {
+		reader, err := db.RawData(context.Background())
+		if err != nil {
+			rawErr <- err
+			return
+		}
+		_, err = io.ReadAll(reader)
+		rawErr <- err
+	}()
+
+	select {
+	case err := <-rawErr:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("RawData blocked while Update was in progress")
+	}
+
+	select {
+	case err := <-updateErr:
+		t.Fatalf("update returned while RawData ran: %v", err)
+	default:
+	}
+
+	cancel()
+	select {
+	case err := <-updateErr:
+		require.Error(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("update did not return after cancel")
+	}
 }
 
 func TestMergedRawDataSharesCachedBytes(t *testing.T) {

@@ -1,6 +1,7 @@
 package entity
 
 import (
+	"encoding/json"
 	"strconv"
 
 	"github.com/maxmind/mmdbwriter/mmdbtype"
@@ -204,6 +205,45 @@ type ISP struct {
 	AutonomousSystemNumber       uint32 `maxminddb:"autonomous_system_number"`
 }
 
+// UnmarshalJSON also accepts the snake_case keys used by MaxMind.
+func (record *ISP) UnmarshalJSON(data []byte) error {
+	type ispFields ISP
+	fields := struct {
+		*ispFields
+		AutonomousSystemOrganization *string `json:"autonomous_system_organization"`
+		AutonomousSystemNumber       *uint32 `json:"autonomous_system_number"`
+		MobileCountryCode            *string `json:"mobile_country_code"`
+		MobileNetworkCode            *string `json:"mobile_network_code"`
+	}{ispFields: (*ispFields)(record)}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if fields.AutonomousSystemOrganization != nil {
+		record.AutonomousSystemOrganization = *fields.AutonomousSystemOrganization
+	}
+	if fields.AutonomousSystemNumber != nil {
+		record.AutonomousSystemNumber = *fields.AutonomousSystemNumber
+	}
+	if fields.MobileCountryCode != nil {
+		record.MobileCountryCode = *fields.MobileCountryCode
+	}
+	if fields.MobileNetworkCode != nil {
+		record.MobileNetworkCode = *fields.MobileNetworkCode
+	}
+	return nil
+}
+
+func (record ISP) ToMMDBType() mmdbtype.Map {
+	return mmdbtype.Map{
+		"autonomous_system_organization": mmdbtype.String(record.AutonomousSystemOrganization),
+		"autonomous_system_number":       mmdbtype.Uint32(record.AutonomousSystemNumber),
+		"isp":                            mmdbtype.String(record.ISP),
+		"mobile_country_code":            mmdbtype.String(record.MobileCountryCode),
+		"mobile_network_code":            mmdbtype.String(record.MobileNetworkCode),
+		"organization":                   mmdbtype.String(record.Organization),
+	}
+}
+
 func (record ISP) MarshalCSV() (names, row []string, err error) {
 	names = []string{
 		"autonomous_system_organization",
@@ -217,7 +257,7 @@ func (record ISP) MarshalCSV() (names, row []string, err error) {
 		record.AutonomousSystemOrganization,
 		record.ISP,
 		record.MobileCountryCode,
-		record.MobileCountryCode,
+		record.MobileNetworkCode,
 		record.Organization,
 		strconv.FormatUint(uint64(record.AutonomousSystemNumber), 10),
 	}

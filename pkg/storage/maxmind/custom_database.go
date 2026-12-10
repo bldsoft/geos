@@ -7,8 +7,10 @@ import (
 	"iter"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 
+	"github.com/bldsoft/geos/pkg/entity"
 	"github.com/bldsoft/geos/pkg/storage/source"
 	"github.com/bldsoft/gost/log"
 	"github.com/oschwald/maxminddb-golang/v2"
@@ -17,14 +19,19 @@ import (
 type CustomDatabase struct {
 	base       atomic.Pointer[MultiMaxMindDB]
 	source     *source.TSUpdatableFile
+	decoder    PatchDecoder
 	lastUpdate source.ModTimeVersion
 }
 
-func NewCustomDatabase(ctx context.Context, source *source.TSUpdatableFile) *CustomDatabase {
+func NewCustomDatabase(ctx context.Context, source *source.TSUpdatableFile, decoders ...PatchDecoder) *CustomDatabase {
 	ctx = context.WithValue(ctx, log.LoggerCtxKey, log.FromContext(ctx).WithFields(log.Fields{"type": "patch"}))
 
 	res := &CustomDatabase{
-		source: source,
+		source:  source,
+		decoder: JSONPatchDecoder[entity.City]{},
+	}
+	if len(decoders) > 0 {
+		res.decoder = decoders[0]
 	}
 	res.base.Store(NewMultiMaxMindDB())
 
@@ -89,14 +96,14 @@ func (db *CustomDatabase) Update(ctx context.Context, force bool) error {
 func (db *CustomDatabase) update(ctx context.Context) error {
 	var patches []Database
 	var err error
-	if filepath.Ext(db.source.LocalPath) == ".json" {
-		patch, err := NewDatabasePatchFromJSON(db.source)
+	if strings.EqualFold(filepath.Ext(db.source.LocalPath), ".json") {
+		patch, err := db.loadJSONPatch(ctx)
 		if err != nil {
 			return err
 		}
 		patches = []Database{patch}
 	} else {
-		patches, err = NewDatabasePatchesFromTarGz(db.source)
+		patches, err = db.loadPatchArchive(ctx)
 		if err != nil {
 			return err
 		}

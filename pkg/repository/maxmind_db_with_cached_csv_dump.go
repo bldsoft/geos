@@ -31,6 +31,7 @@ func withCachedCSVDump[T maxmind.CSVEntity](
 	ctx context.Context,
 	db *maxmind.PatchedDatabase,
 	csvDumpPath string,
+	initialLoadsDone <-chan struct{},
 ) *maxmindDBWithCachedCSVDump {
 	res := &maxmindDBWithCachedCSVDump{
 		PatchedDatabase: db,
@@ -38,11 +39,11 @@ func withCachedCSVDump[T maxmind.CSVEntity](
 		csvDumpPath:     csvDumpPath + ".gz",
 		fileRepository:  source.NewLocalFileRepository(),
 	}
-	res.initCSVDump(ctx)
+	res.initCSVDump(ctx, initialLoadsDone)
 	return res
 }
 
-func (db *maxmindDBWithCachedCSVDump) initCSVDump(ctx context.Context) {
+func (db *maxmindDBWithCachedCSVDump) initCSVDump(ctx context.Context, initialLoadsDone <-chan struct{}) {
 	r, err := db.fileRepository.Reader(ctx, db.csvDumpPath)
 	if err == nil {
 		defer r.Close()
@@ -60,7 +61,20 @@ func (db *maxmindDBWithCachedCSVDump) initCSVDump(ctx context.Context) {
 
 	log.FromContext(ctx).InfoWithFields(log.Fields{"err": err}, "Failed to open GeoIP dump")
 	go func() {
-		if err := db.updateDump(ctx, true); err != nil {
+		if initialLoadsDone != nil {
+			select {
+			case <-initialLoadsDone:
+			case <-ctx.Done():
+				return
+			}
+		}
+		err := utils.RunDatabaseUpdate(ctx, func() error {
+			if db.archivedCSVWithNamesDump.Load() != nil {
+				return nil
+			}
+			return db.updateDump(ctx, true)
+		})
+		if err != nil {
 			log.FromContext(ctx).InfoWithFields(log.Fields{"err": err}, "Failed to update GeoIP dump")
 		}
 	}()

@@ -14,18 +14,33 @@ import (
 var ErrASNNotReady = fmt.Errorf("asn catalog is %w", utils.ErrNotReady)
 
 type ASNStorage struct {
-	db      maxmind.Database
-	catalog atomic.Pointer[index]
+	db                     maxmind.Database
+	catalog                atomic.Pointer[index]
+	initialLoadAttemptDone chan struct{}
 }
 
 func NewASNStorage(ctx context.Context, db maxmind.Database, syncInit ...bool) *ASNStorage {
-	s := &ASNStorage{db: db}
+	s := &ASNStorage{
+		db:                     db,
+		initialLoadAttemptDone: make(chan struct{}),
+	}
+	initialize := func() {
+		defer close(s.initialLoadAttemptDone)
+		_ = utils.RunDatabaseUpdate(ctx, func() error {
+			s.fill(ctx)
+			return nil
+		})
+	}
 	if len(syncInit) > 0 && syncInit[0] {
-		s.fill(ctx)
+		initialize()
 	} else {
-		go s.fill(ctx)
+		go initialize()
 	}
 	return s
+}
+
+func (s *ASNStorage) InitialLoadAttemptDone() <-chan struct{} {
+	return s.initialLoadAttemptDone
 }
 
 func (s *ASNStorage) fill(ctx context.Context) {
@@ -57,13 +72,13 @@ func (s *ASNStorage) GetFiltered(ctx context.Context, filter entity.ASNFilter) (
 }
 
 func collectASNs(ctx context.Context, db maxmind.Database) ([]*entity.ASN, error) {
-	networks, err := db.Networks(ctx)
+	networks, err := maxmind.NetworkRecords(ctx, db)
 	if err != nil {
 		return nil, err
 	}
 	seen := make(map[uint32]string)
-	for result := range networks {
-		if err := result.Err(); err != nil {
+	for result, err := range networks {
+		if err != nil {
 			return nil, err
 		}
 		var rec entity.ISP

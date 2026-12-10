@@ -1,12 +1,16 @@
 package maxmind
 
 import (
+	"cmp"
 	"encoding/json"
+	"fmt"
 	"io"
+	"maps"
 	"net/netip"
-	"sort"
+	"slices"
 
 	"github.com/bldsoft/geos/pkg/entity"
+	"github.com/maxmind/mmdbwriter/mmdbtype"
 )
 
 type JSONRecordReader struct {
@@ -14,49 +18,56 @@ type JSONRecordReader struct {
 	currentIdx int
 }
 
-func NewJSONRecordReader(r io.Reader) (recordReader *JSONRecordReader, err error) {
-	m := make(map[string]entity.City)
-	// m := make(map[string]interface{})
-	dec := json.NewDecoder(r)
-	if err := dec.Decode(&m); err != nil {
+type PatchEntity interface {
+	ToMMDBType() mmdbtype.Map
+}
+
+type PatchDecoder interface {
+	Decode(json.RawMessage) (mmdbtype.Map, error)
+}
+
+// JSONPatchDecoder decodes a JSON patch record for a particular database schema.
+type JSONPatchDecoder[T PatchEntity] struct{}
+
+func (JSONPatchDecoder[T]) Decode(data json.RawMessage) (mmdbtype.Map, error) {
+	var record T
+	if err := json.Unmarshal(data, &record); err != nil {
 		return nil, err
 	}
+	return record.ToMMDBType(), nil
+}
 
-	res := JSONRecordReader{}
-
-	records := make([]MMDBRecord, 0, len(m))
-
-	keys := make([]string, 0, len(m))
-	for key := range m {
-		keys = append(keys, key)
+func NewJSONRecordReader(r io.Reader) (*JSONRecordReader, error) {
+	reader := &JSONRecordReader{}
+	if err := reader.load(r, JSONPatchDecoder[entity.City]{}); err != nil {
+		return nil, err
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		iPrefix, err := netip.ParsePrefix(keys[i])
+	return reader, nil
+}
+
+func (r *JSONRecordReader) load(input io.Reader, decoder PatchDecoder) error {
+	var entries map[string]json.RawMessage
+	if err := json.NewDecoder(input).Decode(&entries); err != nil {
+		return err
+	}
+	records := make([]MMDBRecord, 0, len(entries))
+	for _, key := range slices.Sorted(maps.Keys(entries)) {
+		prefix, err := netip.ParsePrefix(key)
 		if err != nil {
-			return true
+			return err
 		}
-		jPrefix, err := netip.ParsePrefix(keys[j])
+		record, err := decoder.Decode(entries[key])
 		if err != nil {
-			return false
+			return fmt.Errorf("decode patch for %s: %w", key, err)
 		}
-		return iPrefix.Bits() < jPrefix.Bits()
+		records = append(records, MMDBRecord{Network: prefix.Masked(), Data: record})
+	}
+	slices.SortStableFunc(records, func(a, b MMDBRecord) int {
+		return cmp.Compare(a.Network.Bits(), b.Network.Bits())
 	})
-
-	for _, key := range keys {
-		value := m[key]
-		var record MMDBRecord
-		record.Network, err = netip.ParsePrefix(key)
-		if err != nil {
-			return nil, err
-		}
-		record.Data = value.ToMMDBType()
-		// record.Data = toMMDBType(value).(mmdbtype.Map)
-		records = append(records, record)
-	}
-
-	res.records = records
-
-	return &res, nil
+	r.records = records
+	r.currentIdx = 0
+	return nil
 }
 
 func (r *JSONRecordReader) ReadMMDBRecord() (record MMDBRecord, err error) {

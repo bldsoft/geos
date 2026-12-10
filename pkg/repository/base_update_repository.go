@@ -13,7 +13,6 @@ import (
 
 type updaterWithLastErr struct {
 	updateFunc func(ctx context.Context, force bool) error
-	inProgress atomic.Bool
 	lastErr    atomic.Pointer[string]
 }
 
@@ -27,13 +26,7 @@ func (u *updaterWithLastErr) LastErr() *string {
 	return u.lastErr.Load()
 }
 
-func (u *updaterWithLastErr) InProgress() bool {
-	return u.inProgress.Load()
-}
-
 func (u *updaterWithLastErr) Update(ctx context.Context, force bool) error {
-	u.inProgress.Store(true)
-	defer u.inProgress.Store(false)
 	err := u.updateFunc(ctx, force)
 	if err != nil {
 		errStr := err.Error()
@@ -54,6 +47,8 @@ type baseUpdateRepository struct {
 	lockFileName     string
 	autoUpdatePeriod time.Duration
 	updater          *updaterWithLastErr
+	inProgress       atomic.Bool
+	startAfter       <-chan struct{}
 }
 
 func NewBaseUpdateRepository(
@@ -73,36 +68,55 @@ func (r *baseUpdateRepository) StartUpdate(ctx context.Context) error {
 }
 
 func (r *baseUpdateRepository) update(ctx context.Context, opts updateOptions) error {
-	close := func() {
+	if !r.inProgress.CompareAndSwap(false, true) {
+		return utils.ErrUpdateInProgress
+	}
+
+	unlock := func() {
 		_ = r.LocalFileRepository.Remove(ctx, r.lockFileName)
 	}
 	if !opts.force {
-		ok, unlock, err := r.TryLock(ctx, r.lockFileName)
+		ok, unlockFile, err := r.TryLock(ctx, r.lockFileName)
 		if err != nil {
+			r.inProgress.Store(false)
 			return err
 		}
 		if !ok {
+			r.inProgress.Store(false)
 			return utils.ErrUpdateInProgress
 		}
-		close = unlock
+		unlock = unlockFile
+	}
+
+	run := func(ctx context.Context) error {
+		defer r.inProgress.Store(false)
+		defer unlock()
+
+		if r.startAfter != nil {
+			select {
+			case <-r.startAfter:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return utils.RunDatabaseUpdate(ctx, func() error {
+			return r.updater.Update(ctx, opts.force)
+		})
 	}
 
 	if !opts.async {
-		defer close()
-		return r.updater.Update(ctx, opts.force)
+		return run(ctx)
 	}
 
 	var eg errgroup.Group
 	eg.Go(func() error {
-		defer close()
-		ctx = context.WithoutCancel(ctx)
-		return r.updater.Update(ctx, opts.force)
+		return run(context.WithoutCancel(ctx))
 	})
 	return nil
 }
 
 func (r *baseUpdateRepository) IsInProgress() bool {
-	return r.updater.InProgress()
+	return r.inProgress.Load()
 }
 
 func (r *baseUpdateRepository) LastErr() *string {

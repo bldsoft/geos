@@ -95,6 +95,7 @@ func (m *Microservice) initServices() {
 		log.Debug("Log export to ClickHouse is off")
 	}
 
+	geoNamesInitialLoadDone := make(chan struct{})
 	rep := repository.NewGeoIPRepository(repository.GeoIPRepositoryConfig{
 		City: repository.DBConfig{
 			LocalPath:       m.config.GeoDbPath,
@@ -111,8 +112,9 @@ func (m *Microservice) initServices() {
 			RemoteURL:       m.config.GeoDbHostingSource,
 			PatchesLocation: m.config.GeoDbHostingPatchesSource,
 		},
-		CSVDirPath:       m.config.GeoIPCsvDumpDirPath,
-		AutoUpdatePeriod: time.Duration(m.config.AutoUpdatePeriodSec) * time.Second,
+		CSVDirPath:                     m.config.GeoIPCsvDumpDirPath,
+		AutoUpdatePeriod:               time.Duration(m.config.AutoUpdatePeriodSec) * time.Second,
+		InitialGeoNamesLoadAttemptDone: geoNamesInitialLoadDone,
 	})
 	m.geoIpService = service.NewGeoIpService(rep)
 
@@ -124,6 +126,10 @@ func (m *Microservice) initServices() {
 
 	geoNameRep := repository.NewGeoNamesRepository(geonameStorageConfig)
 	m.geoNameService = service.NewGeoNameService(geoNameRep)
+	go func() {
+		<-geoNameRep.InitialLoadAttemptDone()
+		close(geoNamesInitialLoadDone)
+	}()
 
 	m.discovery = common.NewDiscovery(m.config.Server, m.config.Discovery)
 	m.setDiscoveryMeta()

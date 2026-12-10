@@ -33,15 +33,18 @@ func (db *PatchedDatabase) Lookup(ctx context.Context, ip netip.Addr, result any
 }
 
 func (db *PatchedDatabase) Update(ctx context.Context, force bool) error {
-	defer db.invalidateMerged()
-
 	if err := db.db.Update(ctx, force); err != nil {
 		return err
 	}
-
 	if db.custom != nil {
-		return db.custom.Update(ctx, force)
+		if err := db.custom.Update(ctx, force); err != nil {
+			return err
+		}
 	}
+
+	db.mergeMu.Lock()
+	db.merged = nil
+	db.mergeMu.Unlock()
 	return nil
 }
 
