@@ -3,7 +3,7 @@ module github.com/bldsoft/geos
 go 1.27.4
 
 require (
-	github.com/bldsoft/gost v0.0.0-20261111151753-27554bb27d6b
+	github.com/bldsoft/gost v0.0.0-20261211145036-629a20c12d72
 	github.com/derekparker/trie v0.0.0-20230829180723-39f4de51ef7d
 	github.com/gammazero/radixtree v0.5.0
 	github.com/go-chi/chi/v5 v5.5.0
@@ -61,7 +61,7 @@ require (
 	github.com/gorilla/securecookie v1.1.2 // indirect
 	github.com/gorilla/sessions v1.4.0 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect
-	github.com/hashicorp/consul/api v1.35.0 // indirect
+	github.com/hashicorp/consul/api v1.35.1 // indirect
 	github.com/hashicorp/errwrap v1.1.0 // indirect
 	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
 	github.com/hashicorp/go-hclog v1.6.3 // indirect
