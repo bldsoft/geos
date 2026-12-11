@@ -35,8 +35,8 @@ github.com/benbjohnson/clock v1.1.0/go.mod h1:J11/hYXuz8f4ySSvYwY0FKfm+ezbsZBKZx
 github.com/beorn7/perks v0.0.0-20180321164747-3a771d992973/go.mod h1:Dwedo/Wpr24TaqPxmxbtue+5NUziq4I4S80YR8gNf3Q=
 github.com/beorn7/perks v1.0.0/go.mod h1:KWe93zE9D1o94FZ5RNwFwVgaQK1VOXiVxmqh+CedLV8=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
-github.com/bldsoft/gost v0.0.0-20261127073718-d70545ee145f h1:KTAbky2atPsjsJh4pdUUxKN0dV/38oRSgzxgO/DbI/M=
-github.com/bldsoft/gost v0.0.0-20261127073718-d70545ee145f/go.mod h1:jOltmSPjXUIC0sIGJu92P0EjK4pTHkZsa+AR7Snq6UU=
+github.com/bldsoft/gost v0.0.0-20261111151753-27554bb27d6b h1:QtzU/qkXBqRAsCdFMpVtnRTFmUVj0Fd9NQNZ3eBh/J4=
+github.com/bldsoft/gost v0.0.0-20261111151753-27554bb27d6b/go.mod h1:Ct/GHRQr313s+175103Ve5QP/l43XdQ/FwEgBgLSmw0=
 github.com/bldsoft/memberlist v0.0.0-20250318063233-36c35bf6fda4 h1:ZjtI/cNbQ2Y8hynq5YaRyHXn70nG9l1xGkk/KXMcXMc=
 github.com/bldsoft/memberlist v0.0.0-20250318063233-36c35bf6fda4/go.mod h1:5hXa2dAqctVumW+MMzPWJ4ZOKXXmpB7fIDQXeL6bqKA=
 github.com/census-instrumentation/opencensus-proto v0.2.1/go.mod h1:f6KPmirojxKA12rnyqOA5BBL4O983OfeGPqjHWSTneU=
