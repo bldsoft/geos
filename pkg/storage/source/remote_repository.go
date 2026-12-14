@@ -27,7 +27,7 @@ func (r *RemoteFileRepository) Reader(ctx context.Context, path string) (io.Read
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf("server did not return OK: %s", resp.Status)
 	}
 

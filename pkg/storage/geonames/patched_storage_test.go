@@ -132,3 +132,31 @@ func TestMultiStorageStopsWhenLimitIsFilled(t *testing.T) {
 		require.Equal(t, tt.wantSecondCalls, later.countryCalls, "second country source, limit %d", tt.limit)
 	}
 }
+
+func TestStoragePatchMatchesIndexedSearchCaseRules(t *testing.T) {
+	t.Parallel()
+
+	record := NewCustomGeonamesRecord("Minsk", 1)
+	record.Country.Name = "BY"
+	patch := NewStoragePatch([]CustomGeonamesRecord{record})
+	var indexed index[*entity.GeoName]
+	indexed.Init(patch.cities)
+
+	tests := []struct {
+		name   string
+		filter entity.GeoNameFilter
+	}{
+		{name: "name prefix", filter: entity.GeoNameFilter{NamePrefix: "mIN"}},
+		{name: "country code", filter: entity.GeoNameFilter{CountryCodes: []string{"by"}}},
+		{name: "prefix and country", filter: entity.GeoNameFilter{NamePrefix: "min", CountryCodes: []string{"by"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want := indexed.GetFiltered(tt.filter)
+			require.Len(t, want, 1)
+			got, err := patch.Cities(t.Context(), tt.filter)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}

@@ -17,7 +17,7 @@ import (
 type CustomDatabase struct {
 	base       atomic.Pointer[MultiMaxMindDB]
 	source     *source.TSUpdatableFile
-	lastUpdate source.ModTimeVersion
+	lastUpdate atomic.Pointer[source.ModTimeVersion]
 }
 
 func NewCustomDatabase(ctx context.Context, source *source.TSUpdatableFile) *CustomDatabase {
@@ -66,7 +66,7 @@ func (db *CustomDatabase) Update(ctx context.Context, force bool) error {
 	}
 
 	if db.source.RemoteURL == "" {
-		if update.CurrentVersion.Compare(db.lastUpdate) > 0 {
+		if update.CurrentVersion.Compare(db.CurrentVersion()) > 0 {
 			return db.update(ctx)
 		}
 		return nil
@@ -78,7 +78,7 @@ func (db *CustomDatabase) Update(ctx context.Context, force bool) error {
 		}
 	}
 
-	if update.RemoteVersion.Compare(db.lastUpdate) > 0 {
+	if update.RemoteVersion.Compare(db.CurrentVersion()) > 0 {
 		if err := db.update(ctx); err != nil {
 			return err
 		}
@@ -108,12 +108,16 @@ func (db *CustomDatabase) update(ctx context.Context) error {
 	}
 
 	db.base.Store(NewMultiMaxMindDB(patches...))
-	db.lastUpdate = version
+	v := version
+	db.lastUpdate.Store(&v)
 	return nil
 }
 
 func (db *CustomDatabase) CurrentVersion() source.ModTimeVersion {
-	return db.lastUpdate
+	if v := db.lastUpdate.Load(); v != nil {
+		return *v
+	}
+	return source.ModTimeVersion{}
 }
 
 func (db *CustomDatabase) CheckUpdates(ctx context.Context) (source.Update[source.ModTimeVersion], error) {
@@ -124,6 +128,6 @@ func (db *CustomDatabase) CheckUpdates(ctx context.Context) (source.Update[sourc
 	if db.source.RemoteURL == "" {
 		update.RemoteVersion = update.CurrentVersion
 	}
-	update.CurrentVersion = db.lastUpdate
+	update.CurrentVersion = db.CurrentVersion()
 	return update, nil
 }

@@ -20,7 +20,7 @@ type MaxmindDatabase struct {
 	reader atomic.Pointer[maxminddb.Reader]
 	dbRaw  atomic.Pointer[[]byte]
 
-	lastUpdate entity.MMDBVersion
+	lastUpdate atomic.Pointer[entity.MMDBVersion]
 }
 
 func Open(ctx context.Context, source *source.MMDBSource) (*MaxmindDatabase, error) {
@@ -69,7 +69,7 @@ func (db *MaxmindDatabase) Update(ctx context.Context, force bool) error {
 		}
 	}
 
-	if update.RemoteVersion.Compare(source.MMDBVersion(db.lastUpdate)) > 0 {
+	if update.RemoteVersion.Compare(source.MMDBVersion(db.CurrentVersion())) > 0 {
 		if err := db.update(ctx); err != nil {
 			return err
 		}
@@ -102,12 +102,16 @@ func (db *MaxmindDatabase) update(ctx context.Context) error {
 	db.reader.Store(dbReader)
 	db.dbRaw.Store(&dbRaw)
 
-	db.lastUpdate = entity.MMDBVersion(version)
+	v := entity.MMDBVersion(version)
+	db.lastUpdate.Store(&v)
 	return nil
 }
 
 func (db *MaxmindDatabase) CurrentVersion() entity.MMDBVersion {
-	return db.lastUpdate
+	if v := db.lastUpdate.Load(); v != nil {
+		return *v
+	}
+	return entity.MMDBVersion{}
 }
 
 func (db *MaxmindDatabase) CheckUpdates(ctx context.Context) (entity.Update[entity.MMDBVersion], error) {
@@ -116,7 +120,7 @@ func (db *MaxmindDatabase) CheckUpdates(ctx context.Context) (entity.Update[enti
 		return entity.Update[entity.MMDBVersion]{}, err
 	}
 	return entity.Update[entity.MMDBVersion]{
-		CurrentVersion: entity.MMDBVersion(db.lastUpdate),
+		CurrentVersion: db.CurrentVersion(),
 		RemoteVersion:  entity.MMDBVersion(update.RemoteVersion),
 	}, nil
 }
