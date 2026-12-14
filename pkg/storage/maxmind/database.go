@@ -83,6 +83,7 @@ func (db *MaxmindDatabase) update(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = reader.Close() }()
 
 	version, err := db.source.Version(ctx)
 	if err != nil {

@@ -13,27 +13,16 @@ import (
 
 type updaterWithLastErr struct {
 	updateFunc func(ctx context.Context, force bool) error
-	inProgress atomic.Bool
 	lastErr    atomic.Pointer[string]
 }
 
 func newUpdaterWithLastErr(updateFunc func(ctx context.Context, force bool) error) *updaterWithLastErr {
-	return &updaterWithLastErr{
-		updateFunc: updateFunc,
-	}
+	return &updaterWithLastErr{updateFunc: updateFunc}
 }
 
-func (u *updaterWithLastErr) LastErr() *string {
-	return u.lastErr.Load()
-}
-
-func (u *updaterWithLastErr) InProgress() bool {
-	return u.inProgress.Load()
-}
+func (u *updaterWithLastErr) LastErr() *string { return u.lastErr.Load() }
 
 func (u *updaterWithLastErr) Update(ctx context.Context, force bool) error {
-	u.inProgress.Store(true)
-	defer u.inProgress.Store(false)
 	err := u.updateFunc(ctx, force)
 	if err != nil {
 		errStr := err.Error()
@@ -44,32 +33,32 @@ func (u *updaterWithLastErr) Update(ctx context.Context, force bool) error {
 	return nil
 }
 
+type updateOptions struct {
+	force bool
+	async bool
+}
+
 type baseUpdateRepository struct {
 	source.LocalFileRepository
 	lockFileName     string
 	autoUpdatePeriod time.Duration
 	updater          *updaterWithLastErr
 	updateSlot       chan struct{}
+	startAfter       <-chan struct{}
 }
 
-func NewBaseUpdateRepository(
-	lockFileName string,
-	autoUpdatePeriod time.Duration,
-	update func(ctx context.Context, force bool) error,
-) *baseUpdateRepository {
+func NewBaseUpdateRepository(lockFileName string, autoUpdatePeriod time.Duration, update func(ctx context.Context, force bool) error) *baseUpdateRepository {
 	return &baseUpdateRepository{
-		lockFileName:     lockFileName,
-		autoUpdatePeriod: autoUpdatePeriod,
-		updater:          newUpdaterWithLastErr(update),
-		updateSlot:       make(chan struct{}, 1),
+		lockFileName: lockFileName, autoUpdatePeriod: autoUpdatePeriod,
+		updater: newUpdaterWithLastErr(update), updateSlot: make(chan struct{}, 1),
 	}
 }
 
 func (r *baseUpdateRepository) StartUpdate(ctx context.Context) error {
-	return r.update(ctx, true)
+	return r.update(ctx, updateOptions{async: true})
 }
 
-func (r *baseUpdateRepository) update(ctx context.Context, async bool) error {
+func (r *baseUpdateRepository) update(ctx context.Context, opts updateOptions) error {
 	select {
 	case r.updateSlot <- struct{}{}:
 	default:
@@ -77,7 +66,7 @@ func (r *baseUpdateRepository) update(ctx context.Context, async bool) error {
 	}
 
 	ok, unlock, err := r.TryLock(ctx, r.lockFileName)
-	if !ok {
+	if err != nil || !ok {
 		<-r.updateSlot
 		if err != nil {
 			return err
@@ -85,34 +74,34 @@ func (r *baseUpdateRepository) update(ctx context.Context, async bool) error {
 		return utils.ErrUpdateInProgress
 	}
 
-	run := func(ctx context.Context) error {
+	run := func(runCtx context.Context) error {
 		defer func() { <-r.updateSlot }()
 		defer unlock()
-		return r.updater.Update(ctx, false)
+		if r.startAfter != nil {
+			select {
+			case <-r.startAfter:
+			case <-runCtx.Done():
+				return runCtx.Err()
+			}
+		}
+		return utils.RunDatabaseUpdate(runCtx, func() error {
+			return r.updater.Update(runCtx, opts.force)
+		})
 	}
-	if !async {
+	if !opts.async {
 		return run(ctx)
 	}
-
 	var eg errgroup.Group
 	eg.Go(func() error { return run(context.WithoutCancel(ctx)) })
 	return nil
 }
 
-func (r *baseUpdateRepository) IsInProgress() bool {
-	return r.updater.InProgress()
-}
-
-func (r *baseUpdateRepository) LastErr() *string {
-	return r.updater.LastErr()
-}
+func (r *baseUpdateRepository) IsInProgress() bool { return len(r.updateSlot) != 0 }
+func (r *baseUpdateRepository) LastErr() *string   { return r.updater.LastErr() }
 
 func (r *baseUpdateRepository) isInterrupted(ctx context.Context) bool {
 	ok, err := r.LocalFileRepository.Exists(ctx, r.lockFileName)
-	if err != nil {
-		return true
-	}
-	return ok
+	return err != nil || ok
 }
 
 func (r *baseUpdateRepository) recoverInterruptedUpdate(ctx context.Context) error {
@@ -122,7 +111,6 @@ func (r *baseUpdateRepository) recoverInterruptedUpdate(ctx context.Context) err
 		return ctx.Err()
 	}
 	defer func() { <-r.updateSlot }()
-
 	if !r.isInterrupted(ctx) {
 		return nil
 	}
@@ -130,10 +118,18 @@ func (r *baseUpdateRepository) recoverInterruptedUpdate(ctx context.Context) err
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if err := r.updater.Update(ctx, true); err == nil {
+		if r.startAfter != nil {
+			select {
+			case <-r.startAfter:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		err := utils.RunDatabaseUpdate(ctx, func() error { return r.updater.Update(ctx, true) })
+		if err == nil {
 			_ = r.LocalFileRepository.Remove(ctx, r.lockFileName)
 			return nil
 		}
@@ -149,21 +145,16 @@ func (r *baseUpdateRepository) Run(ctx context.Context) error {
 	if err := r.recoverInterruptedUpdate(ctx); err != nil {
 		return err
 	}
-
 	if r.autoUpdatePeriod == 0 {
 		return nil
 	}
-
 	ticker := time.NewTicker(r.autoUpdatePeriod)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			err := r.update(ctx, false)
-			if err != nil {
-				log.FromContext(ctx).ErrorfWithFields(log.Fields{
-					"err": err,
-				}, "failed to update")
+			if err := r.update(ctx, updateOptions{}); err != nil {
+				log.FromContext(ctx).ErrorfWithFields(log.Fields{"err": err}, "failed to update")
 				continue
 			}
 			log.FromContext(ctx).Infof("auto updated successfully")

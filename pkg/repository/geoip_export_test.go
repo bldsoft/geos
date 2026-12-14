@@ -52,10 +52,16 @@ func TestMMDBExportMetadataMatchesPayloadDuringRefresh(t *testing.T) {
 	}()
 
 	require.EqualValues(t, oldExportBuildEpoch, awaitExportTest(t, gate.observed))
-	require.NoError(t, cached.PatchedDatabase.Update(t.Context(), false))
+	oldVersion := cached.CurrentVersion().DB
+	update := make(chan error, 1)
+	go func() { update <- cached.PatchedDatabase.Update(t.Context(), false) }()
+	require.Eventually(t, func() bool {
+		return cached.CurrentVersion().DB.Compare(oldVersion) > 0
+	}, 5*time.Second, 10*time.Millisecond)
 	release()
 
 	export := awaitExportTest(t, got)
+	require.NoError(t, awaitExportTest(t, update))
 	require.NoError(t, export.err)
 	require.EqualValues(t, newExportBuildEpoch, export.database.BuildEpoch)
 	raw, err := io.ReadAll(export.database.Data)
