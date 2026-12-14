@@ -6,6 +6,7 @@
 |SERVICE_PORT|8505|DEPRECATED. Service port|
 |SERVICE_BIND_ADDRESS||Service configuration related to what address bind to and port to listen on|
 |SERVICE_ADDRESS||Service public address|
+|READ_TIMEOUT_MS|30000|Maximum duration for reading the entire request, including the body (in milliseconds)|
 |LOG_LEVEL|info|Log level|
 |LOG_COLOR_ENABLED|false|Enable the colorized output|
 |CLICKHOUSE_DSN||Clickhouse DSN|

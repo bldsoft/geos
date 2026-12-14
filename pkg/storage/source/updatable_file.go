@@ -150,6 +150,7 @@ func (u *UpdatableFile[V]) downloadTempFile(ctx context.Context, tmpFile io.Writ
 
 	reader, err := u.RemoteFileRepository.Reader(ctx, u.RemoteURL)
 	if err != nil {
+		os.Remove(u.tmpFilePath())
 		return err
 	}
 	defer func() {
