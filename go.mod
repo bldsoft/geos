@@ -3,7 +3,7 @@ module github.com/bldsoft/geos
 go 1.27.5
 
 require (
-	github.com/bldsoft/gost v0.0.0-20261211163157-117463c736ed
+	github.com/bldsoft/gost v0.0.0-20261214141158-8c1a6e08bc7c
 	github.com/derekparker/trie v0.0.0-20230829180723-39f4de51ef7d
 	github.com/gammazero/radixtree v0.5.0
 	github.com/go-chi/chi/v5 v5.5.0
