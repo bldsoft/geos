@@ -1,0 +1,31 @@
+# Service description for the catalog (RHDH). Owners come from bldsoft/service-catalog/groups.yaml.
+# Where and in which version it runs the catalog takes from gitops: only what the team knows goes here.
+---
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: geos
+  title: Geos
+  description: IP geolocation service (city, ISP, hosting ranges, GeoNames) over REST and gRPC, used by Streampool
+  tags: [go, grpc, geoip, streampool]
+  annotations:
+    jira/project-key: SPL
+spec:
+  type: service
+  lifecycle: production
+  owner: group:unassigned
+  system: streampool
+  providesApis: [geos-api]
+---
+apiVersion: backstage.io/v1alpha1
+kind: API
+metadata:
+  name: geos-api
+  description: Geos REST API (Swagger 2.0)
+spec:
+  type: openapi
+  lifecycle: production
+  owner: group:unassigned
+  system: streampool
+  definition:
+    $text: ./api/rest/swagger.yaml
